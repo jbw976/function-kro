@@ -34,7 +34,7 @@ trusted() {
   if [ -z "${seen[$u]:-}" ]; then
     p=$(gh api "repos/${REPO}/collaborators/${u}/permission" --jq .permission 2>/dev/null || echo none)
     seen[$u]=$p
-    echo "permission of ${u}: ${p}"
+    echo "permission of ${u}: ${p}" >&2
   fi
   case ${seen[$u]} in
     admin | write) return 0 ;;

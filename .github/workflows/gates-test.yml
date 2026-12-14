@@ -53,15 +53,13 @@ jobs:
             fi
           done
 
-          # There's no rules-for-a-tag endpoint, and reading rulesets with a
-          # token needs a Rulesets permission the App doesn't have. A public
-          # repo's rulesets can be listed and read without a token, so we read
-          # them anonymously.
-          anon_get() {
-            local status
-            status=$(curl -sS --max-time 30 -o "$2" -w '%{http_code}' "${GITHUB_API_URL}/$1") || status="no response"
-            if [ "$status" != 200 ]; then
-              echo "::error::Reading $1 without a token returned ${status}. Body:"
+          # There's no rules-for-a-tag endpoint, so we list the repo's tag
+          # rulesets and read each one. A public repo's rulesets are readable
+          # by anyone, but reads without a token are refused from shared runner
+          # addresses, so we read them with the App token.
+          app_get() {
+            if ! gh api "$1" > "$2"; then
+              echo "::error::Reading $1 with the App token failed. Body:"
               cat "$2" 2>/dev/null || true
               echo
               exit 1
@@ -69,9 +67,9 @@ jobs:
           }
 
           found=false
-          anon_get "repos/${GITHUB_REPOSITORY}/rulesets?targets=tag" "${RUNNER_TEMP}/rulesets.json"
+          app_get "repos/${GITHUB_REPOSITORY}/rulesets?targets=tag" "${RUNNER_TEMP}/rulesets.json"
           while read -r id; do
-            anon_get "repos/${GITHUB_REPOSITORY}/rulesets/${id}" "${RUNNER_TEMP}/ruleset.json"
+            app_get "repos/${GITHUB_REPOSITORY}/rulesets/${id}" "${RUNNER_TEMP}/ruleset.json"
             jq -c '{id, name, target, enforcement, conditions, rules: [.rules[].type]}' "${RUNNER_TEMP}/ruleset.json"
             if jq -e '.target == "tag" and .enforcement == "active"
                 and (.conditions.ref_name.include | any(. == "~ALL")) and .conditions.ref_name.exclude == []

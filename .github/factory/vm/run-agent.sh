@@ -5,8 +5,8 @@
 #
 #   in:  <job-dir>/repo         git repo, tag factory-baseline marks the start
 #        <job-dir>/prompt.md
-#        <job-dir>/config.json  {role, model, max_turns, timeout_minutes,
-#                                api_format, base_url}
+#        <job-dir>/config.json  {role, model, max_turns, max_tokens,
+#                                timeout_minutes, api_format, base_url}
 #   out: <out-dir>/result.json  always written; finished is true only when the
 #                               agent ended on its own, inside its caps, and
 #                               left the output its role needs
@@ -30,6 +30,7 @@ repo=$job/repo
 role=$(jq -r .role "$cfg")
 model=$(jq -r .model "$cfg")
 max_turns=$(jq -r .max_turns "$cfg")
+max_tokens=$(jq -r .max_tokens "$cfg")
 timeout_minutes=$(jq -r .timeout_minutes "$cfg")
 api_format=$(jq -r .api_format "$cfg")
 base_url=$(jq -r .base_url "$cfg")
@@ -59,8 +60,8 @@ else
   # api.anthropic.com instead of through the proxy. The VM holds no key, so
   # that call could only leak a hostname, but there's no reason to allow it.
   # The key in the VM is a placeholder: the proxy replaces it. Every model
-  # alias points at the one model the proxy accepts, so background calls
-  # don't ask for another and get refused.
+  # alias points at the one model the proxy accepts, and max_tokens stays
+  # under its cap, so no request the CLI makes on its own gets refused.
   timeout --kill-after=30s "${timeout_minutes}m" \
     runuser -u agent -- env -i -C "$repo" \
     HOME=/work/home PATH="$PATH" TMPDIR=/work/tmp LANG=C.UTF-8 \
@@ -68,6 +69,7 @@ else
     ANTHROPIC_BASE_URL="$base_url" ANTHROPIC_API_KEY=placeholder-the-proxy-adds-the-key \
     ANTHROPIC_DEFAULT_HAIKU_MODEL="$model" ANTHROPIC_DEFAULT_SONNET_MODEL="$model" \
     ANTHROPIC_DEFAULT_OPUS_MODEL="$model" ANTHROPIC_SMALL_FAST_MODEL="$model" CLAUDE_CODE_SUBAGENT_MODEL="$model" \
+    CLAUDE_CODE_MAX_OUTPUT_TOKENS="$max_tokens" \
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 \
     AGENT_OUT="$agent_out" \
     "$AGENT_CLI" -p --model "$model" --max-turns "$max_turns" --output-format json \

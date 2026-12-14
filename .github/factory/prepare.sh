@@ -4,7 +4,7 @@
 #
 # Env: FACTORY (factory checkout), TARGET (checkout of the base commit), JOB
 # (dir to create), TASK (task.md from the gate), TYPE, MODEL, MODEL_API_FORMAT,
-# MAX_TURNS, AGENT_TIMEOUT_MINUTES, and by role:
+# MAX_TURNS, MAX_TOKENS, AGENT_TIMEOUT_MINUTES, and by role:
 #   review: DIFF (the change to review); for a re-review after a fix round
 #           also PREV_DIFF (the change before it), PREV_FINDINGS (the earlier
 #           review's findings) and FIX_NOTES (the fix round's summary)
@@ -95,7 +95,7 @@ fi
 rm -f "$JOB/checks.json"
 
 jq -n --arg role "$role" --arg model "$MODEL" --arg format "$MODEL_API_FORMAT" \
-  --argjson turns "$MAX_TURNS" --argjson minutes "$AGENT_TIMEOUT_MINUTES" \
-  '{role: $role, model: $model, max_turns: $turns, timeout_minutes: $minutes,
+  --argjson turns "$MAX_TURNS" --argjson tokens "$MAX_TOKENS" --argjson minutes "$AGENT_TIMEOUT_MINUTES" \
+  '{role: $role, model: $model, max_turns: $turns, max_tokens: $tokens, timeout_minutes: $minutes,
     api_format: $format, base_url: "http://192.168.100.1:8787"}' > "$JOB/config.json"
 cat "$JOB/config.json"

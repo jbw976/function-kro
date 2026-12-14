@@ -35,6 +35,12 @@ inputs:
   max-turns:
     description: The agent's turn cap. The proxy allows three model requests per turn.
     required: true
+  max-tokens:
+    description: >-
+      The most output tokens one model request may ask for. The CLI is told
+      to stay under it and the proxy refuses anything over it. The CLI asks
+      for 128000 when left alone.
+    default: "32000"
   timeout-minutes:
     description: The agent's own time limit inside the VM
     required: true
@@ -76,6 +82,7 @@ runs:
         MODEL: ${{ inputs.model }}
         MODEL_API_FORMAT: ${{ inputs.model-api-format }}
         MAX_TURNS: ${{ inputs.max-turns }}
+        MAX_TOKENS: ${{ inputs.max-tokens }}
         AGENT_TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
         DIFF: ${{ inputs.diff }}
         PREV_DIFF: ${{ inputs.prev-diff }}
@@ -98,13 +105,13 @@ runs:
         MODEL_BASE_URL: ${{ inputs.model-base-url }}
         MODEL_API_KEY: ${{ inputs.model-api-key }}
         MAX_TURNS: ${{ inputs.max-turns }}
+        MAX_TOKENS: ${{ inputs.max-tokens }}
         STUB_SCENARIO: ${{ inputs.stub }}
         STUB_ROLE: ${{ inputs.role }}
       run: |
-        # max_tokens: at most 64000 per request; the guard log shows what the
-        # CLI asks for. Requests: three per turn, which leaves room for the
-        # CLI's own retries and side calls.
-        MAX_TOKENS=64000 MAX_REQUESTS=$((MAX_TURNS * 3)) bash .github/factory/proxy.sh
+        # Three requests per turn leaves room for the CLI's own retries and
+        # side calls.
+        MAX_REQUESTS=$((MAX_TURNS * 3)) bash .github/factory/proxy.sh
 
     - name: Run the agent in the VM
       shell: bash

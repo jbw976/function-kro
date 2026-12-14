@@ -1,0 +1,138 @@
+# run-agent <job-dir> <out-dir>
+#
+# The one place the factory knows which agent CLI it runs. Every job that runs
+# an agent gets the same contract, whatever the CLI:
+#
+#   in:  <job-dir>/repo         git repo, tag factory-baseline marks the start
+#        <job-dir>/prompt.md
+#        <job-dir>/config.json  {role, model, max_turns, timeout_minutes,
+#                                api_format, base_url}
+#   out: <out-dir>/result.json  always written; finished is true only when the
+#                               agent ended on its own, inside its caps, and
+#                               left the output its role needs
+#        <out-dir>/diff.patch   work and fix: every change since the baseline
+#        <out-dir>/summary.md   work and fix: the PR description it wrote
+#        <out-dir>/findings.json review: {"findings": [...]}
+#
+# The agent writes only to its repo and to $AGENT_OUT. We copy the files its
+# role needs from there, so nothing else it writes (a transcript, say) can
+# leave the VM. The CLI's own output stays in a root-only directory and only
+# counters from it reach result.json, because the repo is public and its logs
+# and artifacts are readable by anyone signed in.
+#
+# Runs as root under writeShellApplication (errexit, nounset, pipefail).
+
+job=$1
+out=$2
+cfg=$job/config.json
+repo=$job/repo
+
+role=$(jq -r .role "$cfg")
+model=$(jq -r .model "$cfg")
+max_turns=$(jq -r .max_turns "$cfg")
+timeout_minutes=$(jq -r .timeout_minutes "$cfg")
+api_format=$(jq -r .api_format "$cfg")
+base_url=$(jq -r .base_url "$cfg")
+
+private=/work/private
+agent_out=/work/agent-out
+mkdir -p "$private" "$agent_out" /work/home /work/tmp /work/go /work/gocache "$out"
+chmod 700 "$private"
+chown -R agent "$repo" "$agent_out" /work/home /work/tmp /work/go /work/gocache
+
+agent_version=$("$AGENT_CLI" --version 2>/dev/null | head -n1 || true)
+echo "factory: role=$role model=$model max_turns=$max_turns timeout=${timeout_minutes}m cli=$agent_version"
+
+# Only the Anthropic Messages format has an adapter so far. Another format
+# needs its own environment here and its own proxy rules on the runner.
+rc=0
+if [ "$api_format" != anthropic ]; then
+  echo "factory: no adapter for api_format=$api_format"
+  rc=2
+else
+  # WebFetch and WebSearch are denied. No task needs the web, WebSearch is a
+  # billed server-side tool, and WebFetch's domain check goes straight to
+  # api.anthropic.com instead of through the proxy. The VM holds no key, so
+  # that call could only leak a hostname, but there's no reason to allow it.
+  # The key in the VM is a placeholder: the proxy replaces it.
+  timeout --kill-after=30s "${timeout_minutes}m" \
+    runuser -u agent -- env -i -C "$repo" \
+    HOME=/work/home PATH="$PATH" TMPDIR=/work/tmp LANG=C.UTF-8 \
+    GOPATH=/work/go GOCACHE=/work/gocache GOTOOLCHAIN=auto GOFLAGS=-buildvcs=false CGO_ENABLED=0 \
+    ANTHROPIC_BASE_URL="$base_url" ANTHROPIC_API_KEY=placeholder-the-proxy-adds-the-key \
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 \
+    AGENT_OUT="$agent_out" \
+    "$AGENT_CLI" -p --model "$model" --max-turns "$max_turns" --output-format json \
+    --permission-mode bypassPermissions --setting-sources project --no-session-persistence \
+    --disallowedTools "WebFetch,WebSearch" \
+    < "$job/prompt.md" > "$private/cli.json" 2> "$private/cli.err" || rc=$?
+fi
+
+# Anything the agent left running could still change the repo while we read it.
+pkill -KILL -u agent || true
+
+# The CLI's stderr has errors, not the conversation. Its tail is what tells a
+# failed run apart, so it goes to the console.
+echo "factory: cli exit $rc, last lines of stderr:"
+tail -n 20 "$private/cli.err" 2>/dev/null || true
+
+# Counters only. A missing or unparseable file reads as "missing", which is
+# never finished.
+cli() { jq -r "$1" "$private/cli.json" 2>/dev/null || echo null; }
+subtype=$(cli '.subtype // "missing"')
+is_error=$(cli '.is_error // true')
+num_turns=$(cli '.num_turns // 0')
+cost=$(cli '.total_cost_usd // 0')
+duration_ms=$(cli '.duration_ms // 0')
+denials=$(cli '(.permission_denials // []) | length')
+[ "$subtype" = null ] && subtype=missing
+
+# copy_out <name> copies one file the agent wrote, capped at 1 MiB. A symlink
+# or anything else odd is left behind.
+copy_out() {
+  local f=$agent_out/$1
+  if [ -f "$f" ] && [ ! -L "$f" ] && [ "$(stat -c %s "$f")" -le 1048576 ]; then
+    cp "$f" "$out/$1"
+    return 0
+  fi
+  return 1
+}
+
+output_ok=false
+case $role in
+  work | fix)
+    git -c safe.directory='*' -C "$repo" add -A
+    git -c safe.directory='*' -C "$repo" diff --cached --binary factory-baseline > "$out/diff.patch"
+    copy_out summary.md || echo "factory: no summary.md"
+    if [ -s "$out/diff.patch" ]; then
+      output_ok=true
+    else
+      echo "factory: the agent changed nothing"
+    fi
+    ;;
+  review)
+    if copy_out findings.json && jq -e '.findings | type == "array"' "$out/findings.json" > /dev/null 2>&1; then
+      output_ok=true
+    else
+      echo "factory: no valid findings.json"
+    fi
+    ;;
+  *)
+    echo "factory: unknown role $role"
+    ;;
+esac
+
+finished=false
+if [ "$rc" = 0 ] && [ "$subtype" = success ] && [ "$is_error" = false ] && [ "$output_ok" = true ]; then
+  finished=true
+fi
+
+jq -n --arg role "$role" --arg model "$model" --arg cli "$agent_version" \
+  --argjson finished "$finished" --argjson exit_code "$rc" --arg subtype "$subtype" \
+  --argjson is_error "$is_error" --argjson num_turns "$num_turns" --argjson cost "$cost" \
+  --argjson duration_ms "$duration_ms" --argjson max_turns "$max_turns" --argjson denials "$denials" \
+  '{role: $role, agent: "claude-code", agent_version: $cli, model: $model, finished: $finished,
+    exit_code: $exit_code, subtype: $subtype, is_error: $is_error, num_turns: $num_turns,
+    max_turns: $max_turns, total_cost_usd: $cost, duration_ms: $duration_ms,
+    permission_denials: $denials}' > "$out/result.json"
+cat "$out/result.json"

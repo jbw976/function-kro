@@ -1,0 +1,634 @@
+name: Agent
+
+# Takes an issue a maintainer labeled agent-ready to a draft PR:
+#
+#   gate -> work -> verify-1 -> review-1 -> fix-1 -> verify-2 -> review-2 -> fix-2 -> verify-3
+#                                                                                        -> ship
+#
+# A fix round runs only when the review before it has blocking findings, and
+# there are at most two. Agents run in a Firecracker VM, and a proxy outside
+# it holds the model key (.github/factory/). verify runs no agent and holds no
+# secret. Only ship holds the App token, and it runs no agent-written code.
+# Everything the agents get (.github/, .claude/, AGENTS.md) comes from this
+# branch, never from the commit they work on.
+#
+# Ship is a dry run unless the repo variable AGENT_SHIP is "live", or a
+# dispatch asks for it.
+on:
+  issues:
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: Issue number (it still needs agent-ready from a maintainer)
+        required: true
+        type: number
+      stub:
+        description: Stand-in model instead of the real one (no spend)
+        type: choice
+        options: [off, ok, retry, fail]
+        default: off
+      ship:
+        description: dry-run does everything but push and open the PR
+        type: choice
+        options: [dry-run, live]
+        default: dry-run
+      gate-as:
+        description: Test the gate as if this login had applied agent-ready, then stop
+        type: string
+        default: ""
+
+permissions: {}
+
+concurrency:
+  group: agent-issue-${{ github.event.issue.number || inputs.issue }}
+  cancel-in-progress: false
+
+env:
+  ISSUE: ${{ github.event.issue.number || inputs.issue }}
+  MODEL: ${{ vars.MODEL_NAME || 'claude-sonnet-5-5' }}
+  MODEL_BASE_URL: ${{ vars.MODEL_BASE_URL || 'https://api.anthropic.com' }}
+  MODEL_API_FORMAT: ${{ vars.MODEL_API_FORMAT || 'anthropic' }}
+  STUB: ${{ github.event_name == 'workflow_dispatch' && inputs.stub != 'off' && inputs.stub || '' }}
+  GO_VERSION: '1.27.0'
+  GOLANGCI_VERSION: 'v2.13.2'
+
+jobs:
+  gate:
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'agent-ready'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: read
+    outputs:
+      go: ${{ steps.gate.outputs.go }}
+      type: ${{ steps.gate.outputs.type }}
+      base-repo: ${{ steps.gate.outputs.base-repo }}
+      base-sha: ${{ steps.gate.outputs.base-sha }}
+      deps-failing: ${{ steps.gate.outputs.deps-failing }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Gate
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          OUT: ${{ runner.temp }}/gate
+          GATE_AS: ${{ inputs.gate-as }}
+        run: bash .github/factory/gate.sh
+
+      - name: Upload the task
+        if: steps.gate.outputs.go == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: task
+          path: ${{ runner.temp }}/gate/task.md
+          if-no-files-found: error
+
+  work:
+    needs: gate
+    if: needs.gate.outputs.go == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 50
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout factory
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Checkout the base commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ${{ needs.gate.outputs.base-repo }}
+          ref: ${{ needs.gate.outputs.base-sha }}
+          path: target
+          persist-credentials: false
+
+      - name: Download the task
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: task
+          path: ${{ runner.temp }}/task
+
+      - name: Run the agent
+        uses: ./.github/actions/agent-vm
+        with:
+          role: work
+          type: ${{ needs.gate.outputs.type }}
+          task: ${{ runner.temp }}/task/task.md
+          max-turns: 60
+          timeout-minutes: 35
+          model: ${{ env.MODEL }}
+          model-base-url: ${{ env.MODEL_BASE_URL }}
+          model-api-format: ${{ env.MODEL_API_FORMAT }}
+          model-api-key: ${{ env.STUB == '' && secrets.MODEL_API_KEY || '' }}
+          stub: ${{ env.STUB }}
+
+      - name: Upload the result
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: agent-work
+          path: ${{ runner.temp }}/out/
+          if-no-files-found: error
+
+  verify-1:
+    needs: [gate, work]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout factory
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Checkout the base commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ${{ needs.gate.outputs.base-repo }}
+          ref: ${{ needs.gate.outputs.base-sha }}
+          path: target
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: target/go.sum
+
+      - name: Install golangci-lint
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
+        with:
+          version: ${{ env.GOLANGCI_VERSION }}
+          install-only: true
+
+      - name: Download the change
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: agent-work
+          path: ${{ runner.temp }}/run
+
+      - name: Verify
+        env:
+          TYPE: ${{ needs.gate.outputs.type }}
+          TARGET: ${{ github.workspace }}/target
+          RESULT: ${{ runner.temp }}/run/result.json
+          DIFF: ${{ runner.temp }}/run/diff.patch
+          DEPS_FAILING: ${{ needs.gate.outputs.deps-failing }}
+          VERDICT: ${{ runner.temp }}/verdict.json
+        run: bash .github/factory/verify.sh
+
+      - name: Upload the verdict
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verify-1
+          path: ${{ runner.temp }}/verdict.json
+          if-no-files-found: ignore
+
+  review-1:
+    needs: [gate, verify-1]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    outputs:
+      blocking: ${{ steps.agent.outputs.blocking }}
+    steps:
+      - name: Checkout factory
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Checkout the base commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ${{ needs.gate.outputs.base-repo }}
+          ref: ${{ needs.gate.outputs.base-sha }}
+          path: target
+          persist-credentials: false
+
+      - name: Download the task
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: task
+          path: ${{ runner.temp }}/task
+
+      - name: Download the change
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: agent-work
+          path: ${{ runner.temp }}/change
+
+      - name: Run the reviewer
+        id: agent
+        uses: ./.github/actions/agent-vm
+        with:
+          role: review
+          type: ${{ needs.gate.outputs.type }}
+          task: ${{ runner.temp }}/task/task.md
+          diff: ${{ runner.temp }}/change/diff.patch
+          max-turns: 30
+          timeout-minutes: 20
+          model: ${{ env.MODEL }}
+          model-base-url: ${{ env.MODEL_BASE_URL }}
+          model-api-format: ${{ env.MODEL_API_FORMAT }}
+          model-api-key: ${{ env.STUB == '' && secrets.MODEL_API_KEY || '' }}
+          stub: ${{ env.STUB }}
+
+      - name: Upload the findings
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: agent-review-1
+          path: ${{ runner.temp }}/out/
+          if-no-files-found: error
+
+      # Without finished findings there's nothing to fix or ship on.
+      - name: Fail when the reviewer didn't finish
+        if: steps.agent.outputs.finished != 'true'
+        run: |
+          echo "::error::The reviewer didn't finish."
+          exit 1
+
+  fix-1:
+    needs: [gate, review-1]
+    if: needs.review-1.outputs.blocking != '0'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout factory
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Checkout the base commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ${{ needs.gate.outputs.base-repo }}
+          ref: ${{ needs.gate.outputs.base-sha }}
+          path: target
+          persist-credentials: false
+
+      - name: Download the task
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: task
+          path: ${{ runner.temp }}/task
+
+      - name: Download the change
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: agent-work
+          path: ${{ runner.temp }}/change
+
+      - name: Download the findings
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: agent-review-1
+          path: ${{ runner.temp }}/review
+
+      - name: Run the agent
+        uses: ./.github/actions/agent-vm
+        with:
+          role: fix
+          type: ${{ needs.gate.outputs.type }}
+          task: ${{ runner.temp }}/task/task.md
+          diff: ${{ runner.temp }}/change/diff.patch
+          findings: ${{ runner.temp }}/review/findings.json
+          max-turns: 40
+          timeout-minutes: 25
+          model: ${{ env.MODEL }}
+          model-base-url: ${{ env.MODEL_BASE_URL }}
+          model-api-format: ${{ env.MODEL_API_FORMAT }}
+          model-api-key: ${{ env.STUB == '' && secrets.MODEL_API_KEY || '' }}
+          stub: ${{ env.STUB }}
+
+      - name: Upload the result
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: agent-fix-1
+          path: ${{ runner.temp }}/out/
+          if-no-files-found: error
+
+  verify-2:
+    needs: [gate, fix-1]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout factory
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Checkout the base commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ${{ needs.gate.outputs.base-repo }}
+          ref: ${{ needs.gate.outputs.base-sha }}
+          path: target
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: target/go.sum
+
+      - name: Install golangci-lint
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
+        with:
+          version: ${{ env.GOLANGCI_VERSION }}
+          install-only: true
+
+      - name: Download the change
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: agent-fix-1
+          path: ${{ runner.temp }}/run
+
+      - name: Verify
+        env:
+          TYPE: ${{ needs.gate.outputs.type }}
+          TARGET: ${{ github.workspace }}/target
+          RESULT: ${{ runner.temp }}/run/result.json
+          DIFF: ${{ runner.temp }}/run/diff.patch
+          DEPS_FAILING: ${{ needs.gate.outputs.deps-failing }}
+          VERDICT: ${{ runner.temp }}/verdict.json
+        run: bash .github/factory/verify.sh
+
+      - name: Upload the verdict
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verify-2
+          path: ${{ runner.temp }}/verdict.json
+          if-no-files-found: ignore
+
+  review-2:
+    needs: [gate, verify-2]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    outputs:
+      blocking: ${{ steps.agent.outputs.blocking }}
+    steps:
+      - name: Checkout factory
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Checkout the base commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ${{ needs.gate.outputs.base-repo }}
+          ref: ${{ needs.gate.outputs.base-sha }}
+          path: target
+          persist-credentials: false
+
+      - name: Download the task
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: task
+          path: ${{ runner.temp }}/task
+
+      - name: Download the change
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: agent-fix-1
+          path: ${{ runner.temp }}/change
+
+      - name: Run the reviewer
+        id: agent
+        uses: ./.github/actions/agent-vm
+        with:
+          role: review
+          type: ${{ needs.gate.outputs.type }}
+          task: ${{ runner.temp }}/task/task.md
+          diff: ${{ runner.temp }}/change/diff.patch
+          max-turns: 30
+          timeout-minutes: 20
+          model: ${{ env.MODEL }}
+          model-base-url: ${{ env.MODEL_BASE_URL }}
+          model-api-format: ${{ env.MODEL_API_FORMAT }}
+          model-api-key: ${{ env.STUB == '' && secrets.MODEL_API_KEY || '' }}
+          stub: ${{ env.STUB }}
+
+      - name: Upload the findings
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: agent-review-2
+          path: ${{ runner.temp }}/out/
+          if-no-files-found: error
+
+      - name: Fail when the reviewer didn't finish
+        if: steps.agent.outputs.finished != 'true'
+        run: |
+          echo "::error::The reviewer didn't finish."
+          exit 1
+
+  fix-2:
+    needs: [gate, review-2]
+    if: needs.review-2.outputs.blocking != '0'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout factory
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Checkout the base commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ${{ needs.gate.outputs.base-repo }}
+          ref: ${{ needs.gate.outputs.base-sha }}
+          path: target
+          persist-credentials: false
+
+      - name: Download the task
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: task
+          path: ${{ runner.temp }}/task
+
+      - name: Download the change
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: agent-fix-1
+          path: ${{ runner.temp }}/change
+
+      - name: Download the findings
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: agent-review-2
+          path: ${{ runner.temp }}/review
+
+      - name: Run the agent
+        uses: ./.github/actions/agent-vm
+        with:
+          role: fix
+          type: ${{ needs.gate.outputs.type }}
+          task: ${{ runner.temp }}/task/task.md
+          diff: ${{ runner.temp }}/change/diff.patch
+          findings: ${{ runner.temp }}/review/findings.json
+          max-turns: 40
+          timeout-minutes: 25
+          model: ${{ env.MODEL }}
+          model-base-url: ${{ env.MODEL_BASE_URL }}
+          model-api-format: ${{ env.MODEL_API_FORMAT }}
+          model-api-key: ${{ env.STUB == '' && secrets.MODEL_API_KEY || '' }}
+          stub: ${{ env.STUB }}
+
+      - name: Upload the result
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: agent-fix-2
+          path: ${{ runner.temp }}/out/
+          if-no-files-found: error
+
+  verify-3:
+    needs: [gate, fix-2]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout factory
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Checkout the base commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ${{ needs.gate.outputs.base-repo }}
+          ref: ${{ needs.gate.outputs.base-sha }}
+          path: target
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: target/go.sum
+
+      - name: Install golangci-lint
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
+        with:
+          version: ${{ env.GOLANGCI_VERSION }}
+          install-only: true
+
+      - name: Download the change
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: agent-fix-2
+          path: ${{ runner.temp }}/run
+
+      - name: Verify
+        env:
+          TYPE: ${{ needs.gate.outputs.type }}
+          TARGET: ${{ github.workspace }}/target
+          RESULT: ${{ runner.temp }}/run/result.json
+          DIFF: ${{ runner.temp }}/run/diff.patch
+          DEPS_FAILING: ${{ needs.gate.outputs.deps-failing }}
+          VERDICT: ${{ runner.temp }}/verdict.json
+        run: bash .github/factory/verify.sh
+
+      - name: Upload the verdict
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verify-3
+          path: ${{ runner.temp }}/verdict.json
+          if-no-files-found: ignore
+
+  # Ships the diff that passed the last verify: after fix-2, after fix-1 when
+  # review-2 found nothing blocking, or the first one when review-1 didn't.
+  ship:
+    needs: [gate, verify-1, review-1, fix-1, verify-2, review-2, fix-2, verify-3]
+    if: >-
+      always() && needs.gate.outputs.go == 'true' && (
+        needs.verify-3.result == 'success' ||
+        (needs.verify-2.result == 'success' && needs.review-2.result == 'success' && needs.fix-2.result == 'skipped') ||
+        (needs.verify-1.result == 'success' && needs.review-1.result == 'success' && needs.fix-1.result == 'skipped'))
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Create App Token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.AGENT_APP_CLIENT_ID }}
+          private-key: ${{ secrets.AGENT_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Checkout factory
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Checkout the base commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ${{ needs.gate.outputs.base-repo }}
+          ref: ${{ needs.gate.outputs.base-sha }}
+          path: target
+          persist-credentials: false
+
+      - name: Download the task
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: task
+          path: ${{ runner.temp }}/task
+
+      - name: Download the agent runs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: agent-*
+          path: ${{ runner.temp }}/runs
+
+      - name: Ship
+        env:
+          DRY_RUN: ${{ ((github.event_name == 'workflow_dispatch' && inputs.ship == 'live') || (github.event_name == 'issues' && vars.AGENT_SHIP == 'live')) && 'false' || 'true' }}
+          REPO: ${{ github.repository }}
+          TYPE: ${{ needs.gate.outputs.type }}
+          TARGET: ${{ github.workspace }}/target
+          RUNS: ${{ runner.temp }}/runs
+          FINAL: ${{ needs.verify-3.result == 'success' && 'agent-fix-2' || needs.verify-2.result == 'success' && 'agent-fix-1' || 'agent-work' }}
+          TASK: ${{ runner.temp }}/task/task.md
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          OUT: ${{ runner.temp }}/ship
+        run: bash .github/factory/ship.sh
+
+      - name: Upload the PR body
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ship
+          path: ${{ runner.temp }}/ship/
+          if-no-files-found: ignore

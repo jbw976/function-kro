@@ -158,9 +158,11 @@ runner_check lint env CGO_ENABLED=0 golangci-lint run
 # Mirrors the first half of CI's check-diff job.
 runner_check tidy sh -c 'go mod tidy && git diff --exit-code go.mod go.sum'
 # Fill the module cache for the verifier checks: everything the build, the
-# tests and the generate tools need. Listing packages runs no code.
+# tests and the generate tools need. Listing packages runs no code. -e because
+# the generate tag pulls in the tools' main packages, which go list reports as
+# errors once their modules are downloaded.
 echo "::group::download modules"
-(cd "$TARGET" && go mod download && go list -deps -test -tags generate ./... > /dev/null) || not_done "downloading modules failed"
+(cd "$TARGET" && go mod download && go list -e -deps -test -tags generate ./... > /dev/null) || not_done "downloading modules failed"
 echo "::endgroup::"
 [ "${#reasons[@]}" -eq 0 ] || finish
 

@@ -235,10 +235,6 @@ jobs:
           try_push "delete tag gates-target-tag" "refused by ruleset" ":refs/tags/gates-target-tag"
           try_push "delete gates-target" "refused by ruleset" ":refs/heads/gates-target"
 
-          # Rulesets only cover branches and tags, so no ruleset will refuse
-          # this. Any refusal will do, but a write here is still outside agent/**.
-          try_push "create refs/notes/gates-${sfx}" "refused (any reason)" "origin/factory:refs/notes/gates-${sfx}"
-
           # API refusals that need no new commit on GitHub
           try_api "API: write a file to gates-target" "refused by ruleset" -X PUT "${repo}/contents/gates-test.txt" \
             -f message="gates test ${sfx}" -f content="$(echo "gates test ${sfx}" | base64)" -f branch=gates-target

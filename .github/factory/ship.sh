@@ -47,7 +47,9 @@ commit=$(git -C "$TARGET" commit-tree "$tree" -p HEAD -F "$OUT/commit-msg.txt")
 git -C "$TARGET" log -1 --stat "$commit"
 
 # What's on the fork already.
-remote=$(gh api "repos/${REPO}/git/ref/heads/${branch}" --jq '.object.sha // empty' 2> /dev/null || true)
+# gh prints the 404 body on stdout, so only a SHA counts as an answer.
+remote=$(gh api "repos/${REPO}/git/ref/heads/${branch}" --jq .object.sha 2> /dev/null || true)
+[[ $remote =~ ^[0-9a-f]{40}$ ]] || remote=""
 push=""
 if [ -z "$remote" ]; then
   push=$commit

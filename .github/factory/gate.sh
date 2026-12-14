@@ -101,6 +101,10 @@ case $types in
   "") stop "no type label (type:test, type:bugfix or type:deps)" ;;
   *) stop "type labels ${types}: need exactly one of type:test, type:bugfix, type:deps" ;;
 esac
+# The type decides which checks apply, so whoever set it has to pass the same
+# check as the approver. Triage can apply labels without having write access.
+typer=$(jq -r --arg l "$types" '[.timelineItems.nodes[] | select(.__typename == "LabeledEvent" and .label.name == $l)] | last | .actor.login // empty' "$issue_json")
+trusted "$typer" || stop "${types} was applied by ${typer:-nobody we can see}, who doesn't have write access"
 
 if [ -n "${GATE_AS:-}" ]; then
   echo "Test mode: ${GATE_AS} passes the gate. Stopping here."

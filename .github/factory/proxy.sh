@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
 # proxy.sh: starts the model proxy on the runner, outside the VM.
 #
-# Env: MODEL_API_FORMAT, MODEL_BASE_URL, MODEL_API_KEY, STUB_SCENARIO and
-# STUB_ROLE (stub runs only), FACTORY (factory checkout), RUNNER_TEMP.
+# Env: MODEL_API_FORMAT, MODEL_BASE_URL, MODEL_API_KEY, MODEL, MAX_TOKENS,
+# MAX_REQUESTS, STUB_SCENARIO and STUB_ROLE (stub runs only), FACTORY
+# (factory checkout), RUNNER_TEMP.
 #
-# The VM reaches only this proxy, at 192.168.100.1:8787. The proxy forwards
-# POST /v1/messages and adds the key; everything else gets a 403. Token
-# counting is optional for Claude Code, which estimates instead. With
-# STUB_SCENARIO set the upstream is stub-model.py on the runner and no key is
-# involved, so plumbing runs cost nothing.
+# Two pieces. The VM reaches only model-guard.py, at 192.168.100.1:8787,
+# which checks each request (path, model, max_tokens, a per-job count) and
+# holds no key. It hands requests to Caddy on 127.0.0.1:8788, which adds the
+# key and forwards POST /v1/messages only. Token counting is optional for
+# Claude Code, which estimates instead. With STUB_SCENARIO set the upstream
+# is stub-model.py on the runner and no key is involved, so plumbing runs
+# cost nothing.
 set -euo pipefail
 
 # Caddy pinned by digest, the image the sandbox bakeoff ran.
@@ -38,7 +41,7 @@ cat > "$RUNNER_TEMP/Caddyfile" <<'EOF'
 {
   admin off
 }
-:8787 {
+127.0.0.1:8788 {
   @model {
     method POST
     path /v1/messages
@@ -58,14 +61,21 @@ EOF
 MODEL_UPSTREAM=$upstream MODEL_API_KEY=$MODEL_API_KEY docker run -d --name model-proxy --network host \
   -e MODEL_UPSTREAM -e MODEL_API_KEY \
   -v "$RUNNER_TEMP/Caddyfile:/etc/caddy/Caddyfile:ro" "$caddy_image" > /dev/null
+unset MODEL_API_KEY
 
+# The guard runs as the runner user with no key in its environment.
+MODEL=$MODEL MAX_TOKENS=$MAX_TOKENS MAX_REQUESTS=$MAX_REQUESTS \
+  nohup python3 "$FACTORY/.github/factory/model-guard.py" > "$RUNNER_TEMP/model-guard.log" 2>&1 &
+
+up() { [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$1/v1/models")" = 403 ]; }
 for _ in $(seq 30); do
-  if [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8787/v1/models)" = 403 ]; then
-    echo "proxy is up, upstream ${upstream}"
+  if up 8788 && up 8787; then
+    echo "proxy is up: guard on 8787 (model ${MODEL}, max_tokens ${MAX_TOKENS}, ${MAX_REQUESTS} requests), Caddy on 127.0.0.1:8788, upstream ${upstream}"
     exit 0
   fi
   sleep 1
 done
 docker logs model-proxy
+cat "$RUNNER_TEMP/model-guard.log"
 echo "::error::The proxy didn't come up."
 exit 1

@@ -5,9 +5,12 @@ name: Agent
 #   gate -> work -> verify-1 -> review-1 -> fix-1 -> verify-2 -> review-2 -> fix-2 -> verify-3
 #                                                                                        -> ship
 #
-# A fix round runs only when the review before it has blocking findings, and
-# there are at most two. Agents run in a Firecracker VM, and a proxy outside
-# it holds the model key (.github/factory/). verify runs no agent and holds no
+# A fix round runs when the verify before it failed in a way a fix can
+# address (the round gets the failed checks), or when the review after a
+# passing verify has blocking findings (the round gets the findings). There
+# are at most two rounds. review-2 reads only what fix-1 changed, against
+# review-1's findings. Agents run in a Firecracker VM, and a proxy outside it
+# holds the model key (.github/factory/). verify runs no agent and holds no
 # secret. Only ship holds the App token, and it runs no agent-written code.
 # Everything the agents get (.github/, .claude/, AGENTS.md) comes from this
 # branch, never from the commit they work on.
@@ -26,7 +29,7 @@ on:
       stub:
         description: Stand-in model instead of the real one (no spend)
         type: choice
-        options: [off, ok, retry, fail]
+        options: [off, ok, verify-fail, retry, fail]
         default: off
       ship:
         description: dry-run does everything but push and open the PR
@@ -40,8 +43,13 @@ on:
 
 permissions: {}
 
+# One run per issue at a time. A label event other than agent-ready gets a
+# group of its own, so it can't replace a pending agent-ready run.
 concurrency:
-  group: agent-issue-${{ github.event.issue.number || inputs.issue }}
+  group: >-
+    ${{ github.event_name == 'issues' && github.event.label.name != 'agent-ready'
+    && format('agent-other-{0}', github.run_id)
+    || format('agent-issue-{0}', github.event.issue.number || inputs.issue) }}
   cancel-in-progress: false
 
 env:
@@ -50,8 +58,6 @@ env:
   MODEL_BASE_URL: ${{ vars.MODEL_BASE_URL || 'https://api.anthropic.com' }}
   MODEL_API_FORMAT: ${{ vars.MODEL_API_FORMAT || 'anthropic' }}
   STUB: ${{ github.event_name == 'workflow_dispatch' && inputs.stub != 'off' && inputs.stub || '' }}
-  GO_VERSION: '1.27.0'
-  GOLANGCI_VERSION: 'v2.13.2'
 
 jobs:
   gate:
@@ -142,9 +148,15 @@ jobs:
   verify-1:
     needs: [gate, work]
     runs-on: ubuntu-26.04
-    timeout-minutes: 30
+    timeout-minutes: 40
     permissions:
       contents: read
+    env:
+      GOMODCACHE: /tmp/gomodcache
+      GOTOOLCHAIN: local
+    outputs:
+      pass: ${{ steps.verify.outputs.pass }}
+      fixable: ${{ steps.verify.outputs.fixable }}
     steps:
       - name: Checkout factory
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -159,16 +171,20 @@ jobs:
           path: target
           persist-credentials: false
 
+      - name: Read the Go and lint versions from the base's CI
+        id: versions
+        run: bash .github/factory/versions.sh target/.github/workflows/ci.yml >> "$GITHUB_OUTPUT"
+
       - name: Setup Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
-          go-version: ${{ env.GO_VERSION }}
-          cache-dependency-path: target/go.sum
+          go-version: ${{ steps.versions.outputs.go }}
+          cache: false
 
       - name: Install golangci-lint
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
         with:
-          version: ${{ env.GOLANGCI_VERSION }}
+          version: ${{ steps.versions.outputs.lint }}
           install-only: true
 
       - name: Download the change
@@ -178,21 +194,24 @@ jobs:
           path: ${{ runner.temp }}/run
 
       - name: Verify
+        id: verify
         env:
           TYPE: ${{ needs.gate.outputs.type }}
           TARGET: ${{ github.workspace }}/target
           RESULT: ${{ runner.temp }}/run/result.json
           DIFF: ${{ runner.temp }}/run/diff.patch
           DEPS_FAILING: ${{ needs.gate.outputs.deps-failing }}
-          VERDICT: ${{ runner.temp }}/verdict.json
-        run: bash .github/factory/verify.sh
+          VERDICT: ${{ runner.temp }}/verdict/verdict.json
+        run: |
+          mkdir -p "$(dirname "$VERDICT")"
+          bash .github/factory/verify.sh
 
       - name: Upload the verdict
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: verify-1
-          path: ${{ runner.temp }}/verdict.json
+          path: ${{ runner.temp }}/verdict/verdict.json
           if-no-files-found: ignore
 
   review-1:
@@ -261,8 +280,11 @@ jobs:
           exit 1
 
   fix-1:
-    needs: [gate, review-1]
-    if: needs.review-1.outputs.blocking != '0'
+    needs: [gate, work, verify-1, review-1]
+    if: >-
+      ${{ !cancelled() && needs.gate.outputs.go == 'true' && needs.work.result == 'success' && (
+        (needs.verify-1.result == 'failure' && needs.verify-1.outputs.fixable == 'true') ||
+        (needs.review-1.result == 'success' && needs.review-1.outputs.blocking != '0')) }}
     runs-on: ubuntu-26.04
     timeout-minutes: 40
     permissions:
@@ -294,10 +316,18 @@ jobs:
           path: ${{ runner.temp }}/change
 
       - name: Download the findings
+        if: needs.review-1.result == 'success'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: agent-review-1
           path: ${{ runner.temp }}/review
+
+      - name: Download the failed checks
+        if: needs.review-1.result != 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: verify-1
+          path: ${{ runner.temp }}/verdict
 
       - name: Run the agent
         uses: ./.github/actions/agent-vm
@@ -306,7 +336,8 @@ jobs:
           type: ${{ needs.gate.outputs.type }}
           task: ${{ runner.temp }}/task/task.md
           diff: ${{ runner.temp }}/change/diff.patch
-          findings: ${{ runner.temp }}/review/findings.json
+          findings: ${{ needs.review-1.result == 'success' && format('{0}/review/findings.json', runner.temp) || '' }}
+          checks: ${{ needs.review-1.result != 'success' && format('{0}/verdict/verdict.json', runner.temp) || '' }}
           max-turns: 40
           timeout-minutes: 25
           model: ${{ env.MODEL }}
@@ -325,10 +356,17 @@ jobs:
 
   verify-2:
     needs: [gate, fix-1]
+    if: ${{ !cancelled() && needs.fix-1.result == 'success' }}
     runs-on: ubuntu-26.04
-    timeout-minutes: 30
+    timeout-minutes: 40
     permissions:
       contents: read
+    env:
+      GOMODCACHE: /tmp/gomodcache
+      GOTOOLCHAIN: local
+    outputs:
+      pass: ${{ steps.verify.outputs.pass }}
+      fixable: ${{ steps.verify.outputs.fixable }}
     steps:
       - name: Checkout factory
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -343,16 +381,20 @@ jobs:
           path: target
           persist-credentials: false
 
+      - name: Read the Go and lint versions from the base's CI
+        id: versions
+        run: bash .github/factory/versions.sh target/.github/workflows/ci.yml >> "$GITHUB_OUTPUT"
+
       - name: Setup Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
-          go-version: ${{ env.GO_VERSION }}
-          cache-dependency-path: target/go.sum
+          go-version: ${{ steps.versions.outputs.go }}
+          cache: false
 
       - name: Install golangci-lint
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
         with:
-          version: ${{ env.GOLANGCI_VERSION }}
+          version: ${{ steps.versions.outputs.lint }}
           install-only: true
 
       - name: Download the change
@@ -362,25 +404,32 @@ jobs:
           path: ${{ runner.temp }}/run
 
       - name: Verify
+        id: verify
         env:
           TYPE: ${{ needs.gate.outputs.type }}
           TARGET: ${{ github.workspace }}/target
           RESULT: ${{ runner.temp }}/run/result.json
           DIFF: ${{ runner.temp }}/run/diff.patch
           DEPS_FAILING: ${{ needs.gate.outputs.deps-failing }}
-          VERDICT: ${{ runner.temp }}/verdict.json
-        run: bash .github/factory/verify.sh
+          VERDICT: ${{ runner.temp }}/verdict/verdict.json
+        run: |
+          mkdir -p "$(dirname "$VERDICT")"
+          bash .github/factory/verify.sh
 
       - name: Upload the verdict
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: verify-2
-          path: ${{ runner.temp }}/verdict.json
+          path: ${{ runner.temp }}/verdict/verdict.json
           if-no-files-found: ignore
 
+  # After a review-driven fix round this re-reviews only what fix-1 changed,
+  # against review-1's findings. After a verify-driven one review-1 never ran,
+  # so this is the change's first review and reads all of it.
   review-2:
-    needs: [gate, verify-2]
+    needs: [gate, review-1, fix-1, verify-2]
+    if: ${{ !cancelled() && needs.verify-2.result == 'success' }}
     runs-on: ubuntu-26.04
     timeout-minutes: 35
     permissions:
@@ -413,6 +462,20 @@ jobs:
           name: agent-fix-1
           path: ${{ runner.temp }}/change
 
+      - name: Download the change before the fix round
+        if: needs.review-1.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: agent-work
+          path: ${{ runner.temp }}/before
+
+      - name: Download the earlier findings
+        if: needs.review-1.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: agent-review-1
+          path: ${{ runner.temp }}/review
+
       - name: Run the reviewer
         id: agent
         uses: ./.github/actions/agent-vm
@@ -421,6 +484,9 @@ jobs:
           type: ${{ needs.gate.outputs.type }}
           task: ${{ runner.temp }}/task/task.md
           diff: ${{ runner.temp }}/change/diff.patch
+          prev-diff: ${{ needs.review-1.result == 'success' && format('{0}/before/diff.patch', runner.temp) || '' }}
+          prev-findings: ${{ needs.review-1.result == 'success' && format('{0}/review/findings.json', runner.temp) || '' }}
+          fix-notes: ${{ needs.review-1.result == 'success' && format('{0}/change/summary.md', runner.temp) || '' }}
           max-turns: 30
           timeout-minutes: 20
           model: ${{ env.MODEL }}
@@ -444,8 +510,11 @@ jobs:
           exit 1
 
   fix-2:
-    needs: [gate, review-2]
-    if: needs.review-2.outputs.blocking != '0'
+    needs: [gate, fix-1, verify-2, review-2]
+    if: >-
+      ${{ !cancelled() && needs.fix-1.result == 'success' && (
+        (needs.verify-2.result == 'failure' && needs.verify-2.outputs.fixable == 'true') ||
+        (needs.review-2.result == 'success' && needs.review-2.outputs.blocking != '0')) }}
     runs-on: ubuntu-26.04
     timeout-minutes: 40
     permissions:
@@ -477,10 +546,18 @@ jobs:
           path: ${{ runner.temp }}/change
 
       - name: Download the findings
+        if: needs.review-2.result == 'success'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: agent-review-2
           path: ${{ runner.temp }}/review
+
+      - name: Download the failed checks
+        if: needs.review-2.result != 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: verify-2
+          path: ${{ runner.temp }}/verdict
 
       - name: Run the agent
         uses: ./.github/actions/agent-vm
@@ -489,7 +566,8 @@ jobs:
           type: ${{ needs.gate.outputs.type }}
           task: ${{ runner.temp }}/task/task.md
           diff: ${{ runner.temp }}/change/diff.patch
-          findings: ${{ runner.temp }}/review/findings.json
+          findings: ${{ needs.review-2.result == 'success' && format('{0}/review/findings.json', runner.temp) || '' }}
+          checks: ${{ needs.review-2.result != 'success' && format('{0}/verdict/verdict.json', runner.temp) || '' }}
           max-turns: 40
           timeout-minutes: 25
           model: ${{ env.MODEL }}
@@ -508,10 +586,14 @@ jobs:
 
   verify-3:
     needs: [gate, fix-2]
+    if: ${{ !cancelled() && needs.fix-2.result == 'success' }}
     runs-on: ubuntu-26.04
-    timeout-minutes: 30
+    timeout-minutes: 40
     permissions:
       contents: read
+    env:
+      GOMODCACHE: /tmp/gomodcache
+      GOTOOLCHAIN: local
     steps:
       - name: Checkout factory
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -526,16 +608,20 @@ jobs:
           path: target
           persist-credentials: false
 
+      - name: Read the Go and lint versions from the base's CI
+        id: versions
+        run: bash .github/factory/versions.sh target/.github/workflows/ci.yml >> "$GITHUB_OUTPUT"
+
       - name: Setup Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
-          go-version: ${{ env.GO_VERSION }}
-          cache-dependency-path: target/go.sum
+          go-version: ${{ steps.versions.outputs.go }}
+          cache: false
 
       - name: Install golangci-lint
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
         with:
-          version: ${{ env.GOLANGCI_VERSION }}
+          version: ${{ steps.versions.outputs.lint }}
           install-only: true
 
       - name: Download the change
@@ -545,45 +631,62 @@ jobs:
           path: ${{ runner.temp }}/run
 
       - name: Verify
+        id: verify
         env:
           TYPE: ${{ needs.gate.outputs.type }}
           TARGET: ${{ github.workspace }}/target
           RESULT: ${{ runner.temp }}/run/result.json
           DIFF: ${{ runner.temp }}/run/diff.patch
           DEPS_FAILING: ${{ needs.gate.outputs.deps-failing }}
-          VERDICT: ${{ runner.temp }}/verdict.json
-        run: bash .github/factory/verify.sh
+          VERDICT: ${{ runner.temp }}/verdict/verdict.json
+        run: |
+          mkdir -p "$(dirname "$VERDICT")"
+          bash .github/factory/verify.sh
 
       - name: Upload the verdict
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: verify-3
-          path: ${{ runner.temp }}/verdict.json
+          path: ${{ runner.temp }}/verdict/verdict.json
           if-no-files-found: ignore
 
   # Ships the diff that passed the last verify: after fix-2, after fix-1 when
-  # review-2 found nothing blocking, or the first one when review-1 didn't.
+  # review-2 found nothing blocking, or the work diff when review-1 didn't.
   ship:
     needs: [gate, verify-1, review-1, fix-1, verify-2, review-2, fix-2, verify-3]
     if: >-
-      always() && needs.gate.outputs.go == 'true' && (
+      ${{ !cancelled() && needs.gate.outputs.go == 'true' && (
         needs.verify-3.result == 'success' ||
         (needs.verify-2.result == 'success' && needs.review-2.result == 'success' && needs.fix-2.result == 'skipped') ||
-        (needs.verify-1.result == 'success' && needs.review-1.result == 'success' && needs.fix-1.result == 'skipped'))
+        (needs.verify-1.result == 'success' && needs.review-1.result == 'success' && needs.fix-1.result == 'skipped')) }}
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
       contents: read
+      pull-requests: read
+    env:
+      DRY_RUN: ${{ ((github.event_name == 'workflow_dispatch' && inputs.ship == 'live') || (github.event_name == 'issues' && vars.AGENT_SHIP == 'live')) && 'false' || 'true' }}
+      APP_SLUG: ${{ vars.AGENT_APP_SLUG || 'function-kro-agent' }}
     steps:
+      # A dry run never holds the write token.
       - name: Create App Token
         id: app-token
+        if: env.DRY_RUN == 'false'
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.AGENT_APP_CLIENT_ID }}
           private-key: ${{ secrets.AGENT_APP_PRIVATE_KEY }}
           permission-contents: write
           permission-pull-requests: write
+
+      - name: Check the App is the one the commits name
+        if: env.DRY_RUN == 'false' && steps.app-token.outputs.app-slug != env.APP_SLUG
+        env:
+          MINTED: ${{ steps.app-token.outputs.app-slug }}
+        run: |
+          echo "::error::The App token is for ${MINTED}, but commits would name ${APP_SLUG}. Set the AGENT_APP_SLUG variable."
+          exit 1
 
       - name: Checkout factory
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -612,15 +715,14 @@ jobs:
 
       - name: Ship
         env:
-          DRY_RUN: ${{ ((github.event_name == 'workflow_dispatch' && inputs.ship == 'live') || (github.event_name == 'issues' && vars.AGENT_SHIP == 'live')) && 'false' || 'true' }}
           REPO: ${{ github.repository }}
           TYPE: ${{ needs.gate.outputs.type }}
           TARGET: ${{ github.workspace }}/target
           RUNS: ${{ runner.temp }}/runs
           FINAL: ${{ needs.verify-3.result == 'success' && 'agent-fix-2' || needs.verify-2.result == 'success' && 'agent-fix-1' || 'agent-work' }}
           TASK: ${{ runner.temp }}/task/task.md
-          GH_TOKEN: ${{ steps.app-token.outputs.token }}
-          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          GH_TOKEN: ${{ github.token }}
+          APP_TOKEN: ${{ steps.app-token.outputs.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           OUT: ${{ runner.temp }}/ship
         run: bash .github/factory/ship.sh

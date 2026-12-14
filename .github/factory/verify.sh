@@ -3,126 +3,240 @@
 #
 # Env: TYPE, TARGET (checkout of the base commit), RESULT (the agent run's
 # result.json), DIFF, DEPS_FAILING (type:deps: comma list of the Renovate PR's
-# failing checks), VERDICT (path to write verdict.json), GITHUB_STEP_SUMMARY.
+# failing checks), VERDICT (path to write verdict.json), GOMODCACHE (shared,
+# written only by this script), GITHUB_OUTPUT, GITHUB_STEP_SUMMARY.
 #
-# The path rules run before any of the agent's code does. The checks that run
-# its code (build, test, lint, generate) all run, so one report shows every
-# failure.
+# The agent's code must not be able to change any verdict but its own. So:
+# - The path and content rules run first, before anything builds.
+# - build, lint and go mod tidy run as the runner user. None of them executes
+#   code from the diff, and the diff can't change the lint config or add a
+#   //go:generate line.
+# - Every check that executes code from the diff (go test, the bugfix check
+#   on the base commit) or could if a dependency changed (go generate) runs
+#   as `verifier`, a user with no sudo, in its own copy of the tree with its
+#   own HOME, build cache and temp dir, and a module cache it can only read.
+#   Its processes are killed before the next check starts.
+# - This script, as the runner user, records each verdict from exit codes and
+#   from files only it can write.
 set -uo pipefail
 
 reasons=()
 declare -A checks
+declare -A tails
+fixable=true
+logdir=$(mktemp -d)
+
+out() { echo "$1=$2" >> "$GITHUB_OUTPUT"; }
 
 finish() {
-  local pass=true
+  local pass=true k c='{}' t='{}'
   [ "${#reasons[@]}" -eq 0 ] || pass=false
+  [ "$pass" = false ] || fixable=false
   {
     echo "### verify: $([ "$pass" = true ] && echo passed || echo failed)"
     echo
     for k in "${!checks[@]}"; do echo "- ${k}: ${checks[$k]}"; done
     for r in "${reasons[@]}"; do echo "- not done: ${r}"; done
   } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
-  local c='{}' k
   for k in "${!checks[@]}"; do c=$(jq -c --arg k "$k" --arg v "${checks[$k]}" '. + {($k): $v}' <<< "$c"); done
-  jq -n --argjson pass "$pass" --arg type "$TYPE" --argjson checks "$c" \
-    --args '{pass: $pass, type: $type, checks: $checks, reasons: $ARGS.positional}' "${reasons[@]}" > "$VERDICT"
-  cat "$VERDICT"
+  for k in "${!tails[@]}"; do t=$(jq -c --arg k "$k" --arg v "${tails[$k]}" '. + {($k): $v}' <<< "$t"); done
+  # output holds the end of each failed check's log, for the next fix round.
+  jq -n --argjson pass "$pass" --argjson fixable "$fixable" --arg type "$TYPE" \
+    --argjson checks "$c" --argjson output "$t" \
+    --args '{pass: $pass, fixable: $fixable, type: $type, checks: $checks, reasons: $ARGS.positional, output: $output}' \
+    "${reasons[@]}" > "$VERDICT"
+  jq 'del(.output)' "$VERDICT"
+  out pass "$pass"
+  out fixable "$fixable"
   [ "$pass" = true ]
   exit $?
 }
 not_done() { echo "::error::$*"; reasons+=("$*"); }
+# Nothing for a fix round to work from: the agent stopped early, left no diff,
+# or left one that doesn't apply.
+stop_unfixable() { fixable=false; not_done "$*"; finish; }
 
-# run_check <name> <command...> runs one check in the target and records it.
-run_check() {
-  local name=$1
+# record <name> <rc> <log> records one check and keeps the end of its log when
+# it failed.
+record() {
+  if [ "$2" = 0 ]; then
+    checks[$1]=pass
+  else
+    checks[$1]=fail
+    tails[$1]=$(tail -n 60 "$3")
+    not_done "$1 failed"
+  fi
+}
+
+# runner_check <name> <command...>: a check that executes nothing from the
+# diff, run as the runner user in the target.
+runner_check() {
+  local name=$1 rc=0
   shift
   echo "::group::${name}"
-  if (cd "$TARGET" && "$@"); then
-    checks[$name]=pass
-  else
-    checks[$name]=fail
-    not_done "${name} failed"
-  fi
+  (cd "$TARGET" && "$@") > "$logdir/$name.log" 2>&1 || rc=$?
+  cat "$logdir/$name.log"
   echo "::endgroup::"
+  record "$name" "$rc" "$logdir/$name.log"
+}
+
+# as_verifier <name> <src> <command...> copies <src>, without .git, to a fresh
+# /tmp/verify-<name> owned by verifier and runs the command there as
+# verifier. Output goes to $logdir/<name>.log, which only we can write. The
+# module cache was filled by us, so GOPROXY=off keeps the check from fetching
+# anything into it.
+as_verifier() {
+  local name=$1 src=$2 rc=0
+  shift 2
+  local d=/tmp/verify-$name
+  sudo rm -rf "$d"
+  sudo install -d -o verifier -m 755 "$d" "$d/src" "$d/home" "$d/tmp" "$d/gocache"
+  tar -C "$src" --exclude=./.git -cf - . | sudo -u verifier tar -C "$d/src" -xf -
+  # shellcheck disable=SC2024 # the redirect is ours on purpose: the log stays runner-owned
+  sudo -u verifier env -i -C "$d/src" PATH="$PATH" HOME="$d/home" TMPDIR="$d/tmp" \
+    GOCACHE="$d/gocache" GOMODCACHE="$GOMODCACHE" GOENV=off GOFLAGS="-mod=readonly -buildvcs=false" \
+    GOPROXY=off GOTOOLCHAIN=local GOTELEMETRY=off \
+    timeout 20m "$@" > "$logdir/$name.log" 2>&1 || rc=$?
+  sudo pkill -KILL -u verifier || true
+  return "$rc"
 }
 
 # A missing or unfinished result is never done, whatever else is there.
 if ! jq -e '.finished == true' "$RESULT" > /dev/null 2>&1; then
-  not_done "the agent didn't finish ($(jq -r '"exit \(.exit_code), subtype \(.subtype), is_error \(.is_error)"' "$RESULT" 2> /dev/null || echo "no result.json"))"
-  finish
+  stop_unfixable "the agent didn't finish ($(jq -r '"exit \(.exit_code), subtype \(.subtype), is_error \(.is_error)"' "$RESULT" 2> /dev/null || echo "no result.json"))"
 fi
-if [ ! -s "$DIFF" ]; then
-  not_done "empty diff"
-  finish
-fi
-if ! git -C "$TARGET" apply --index "$DIFF"; then
-  not_done "the diff doesn't apply to the base commit"
-  finish
-fi
+[ -s "$DIFF" ] || stop_unfixable "empty diff"
+git -C "$TARGET" update-index -q --refresh || true
+git -C "$TARGET" apply --index "$DIFF" || stop_unfixable "the diff doesn't apply to the base commit"
 
-# Path rules. --no-renames lists both sides of a rename.
+# Path rules. --no-renames lists both sides of a rename. The lint config is
+# the base's, so a diff can't turn linters off.
 paths=$(git -C "$TARGET" diff --cached --name-only --no-renames HEAD)
 echo "changed paths:"
 echo "$paths"
-bad=$(grep -E '^\.github/|(^|/)\.claude/|(^|/)(AGENTS|CLAUDE)\.md$' <<< "$paths" || true)
+bad=$(grep -E '^\.github/|(^|/)\.claude/|(^|/)(AGENTS|CLAUDE)\.md$|(^|/)\.golangci\.ya?ml$' <<< "$paths" || true)
 [ -z "$bad" ] || not_done "changes paths the agent may not touch: $(tr '\n' ' ' <<< "$bad")"
 # Symlinks and submodules could point a later step somewhere the path rules
 # never looked.
 if git -C "$TARGET" diff --cached --summary HEAD | grep -Eq 'mode 120000|mode 160000'; then
   not_done "adds a symlink or submodule"
 fi
+# go generate runs only the base's directives, so the generated-code check
+# compares against the tools the repo already uses.
+if git -C "$TARGET" diff --cached HEAD | grep -E '^[-+]' | grep -vE '^(\+\+\+|---) ' | grep -q '//go:generate'; then
+  not_done "adds, changes or removes a //go:generate line"
+fi
 if [ "$TYPE" = type:test ]; then
   bad=$(grep -Ev '_test\.go$|(^|/)testdata/' <<< "$paths" || true)
   [ -z "$bad" ] || not_done "type:test may change only *_test.go and testdata/, but changes: $(tr '\n' ' ' <<< "$bad")"
 fi
 if [ "$TYPE" = type:deps ]; then
-  # Our three checks are the CI jobs a Renovate PR fails on. A failing check
-  # we can't rerun here can't be shown fixed.
+  # Our checks cover the CI jobs a Renovate PR fails on. A failing check we
+  # can't rerun here can't be shown fixed, by this run or a fix round.
   IFS=, read -ra failing <<< "$DEPS_FAILING"
   for c in "${failing[@]}"; do
     case $c in
       lint | check-diff | unit-test) ;;
-      *) not_done "the Renovate PR's failing check ${c} isn't one verify can rerun" ;;
+      *) fixable=false; not_done "the Renovate PR's failing check ${c} isn't one verify can rerun" ;;
     esac
   done
 fi
 [ "${#reasons[@]}" -eq 0 ] || finish
 
-# type:bugfix: the new or changed tests must fail on the base commit with only
-# the test files applied, and pass with the whole change.
+# The verifier user, and proof it can't write what we record verdicts in.
+id verifier > /dev/null 2>&1 || sudo useradd --create-home verifier
+for f in "$GITHUB_OUTPUT" "$logdir" "$(dirname "$VERDICT")"; do
+  if sudo -u verifier test -w "$f"; then
+    echo "::error::verifier can write ${f}; refusing to run the agent's code"
+    exit 1
+  fi
+done
+
+# Checks that execute nothing from the diff.
+runner_check build env CGO_ENABLED=0 go build ./...
+runner_check lint env CGO_ENABLED=0 golangci-lint run
+# Mirrors the first half of CI's check-diff job.
+runner_check tidy sh -c 'go mod tidy && git diff --exit-code go.mod go.sum'
+# Fill the module cache for the verifier checks: everything the build, the
+# tests and the generate tools need. Listing packages runs no code.
+echo "::group::download modules"
+(cd "$TARGET" && go mod download && go list -deps -test -tags generate ./... > /dev/null) || not_done "downloading modules failed"
+echo "::endgroup::"
+[ "${#reasons[@]}" -eq 0 ] || finish
+
+# Checks that execute code: each as verifier, in its own copy.
+
+# The second half of check-diff: go generate in a copy, then compare the copy
+# with the tree we hold. diff runs as root only to read the verifier's files;
+# it doesn't follow symlinks.
+echo "::group::generated"
+rc=0
+as_verifier generated "$TARGET" go generate ./... || rc=$?
+cat "$logdir/generated.log"
+if [ "$rc" = 0 ]; then
+  # shellcheck disable=SC2024 # as above, the output file stays runner-owned
+  sudo timeout 300 diff -rq --no-dereference -x .git "$TARGET" /tmp/verify-generated/src > "$logdir/generated.diff" 2>&1 || rc=$?
+  cat "$logdir/generated.diff" >> "$logdir/generated.log"
+  cat "$logdir/generated.diff"
+fi
+echo "::endgroup::"
+record generated "$rc" "$logdir/generated.log"
+
+# go test -json, so a failure can be told apart from a build failure and each
+# named test's outcome can be read. text_of turns it back into plain output.
+text_of() { jq -rR 'fromjson? | select(.Action == "output") | .Output' "$1" | sed '/^$/d'; }
+
+# type:bugfix: the new or changed tests must fail as tests (not as a build
+# failure) on the base commit with only the test files applied, and pass with
+# the whole change.
+tests=""
 if [ "$TYPE" = type:bugfix ]; then
   tdiff=$(git -C "$TARGET" diff --cached -U0 HEAD -- '*_test.go')
   tests=$( {
     grep -oE '^\+func (Test[A-Za-z0-9_]*)\(' <<< "$tdiff" | sed -E 's/^\+func (Test[A-Za-z0-9_]*)\(/\1/'
     grep -oE '^@@ .* @@ func (Test[A-Za-z0-9_]*)\(' <<< "$tdiff" | sed -E 's/.*func (Test[A-Za-z0-9_]*)\(/\1/'
   } | sort -u | paste -sd '|')
-  pkgs=$(git -C "$TARGET" diff --cached --name-only HEAD -- '*_test.go' | xargs -r -n1 dirname | sort -u | sed 's|^|./|')
+  mapfile -t pkgs < <(git -C "$TARGET" diff --cached --name-only HEAD -- '*_test.go' | xargs -r -n1 dirname | sort -u | sed 's|^|./|')
   if [ -z "$tests" ]; then
     not_done "type:bugfix needs a new or changed Test function"
   else
-    echo "bugfix tests: ${tests} in ${pkgs//$'\n'/ }"
-    base=$(mktemp -d)
+    echo "::group::bugfix tests on the base commit (must fail as tests)"
+    echo "tests: ${tests} in ${pkgs[*]}"
+    base=$logdir/base
     git -C "$TARGET" worktree add --quiet --detach "$base" HEAD
-    git -C "$TARGET" diff --cached --binary HEAD -- '*_test.go' '*testdata/*' > "$base.patch"
-    git -C "$base" apply "$base.patch"
-    echo "::group::bugfix tests on the base commit (must fail)"
-    # shellcheck disable=SC2086 # one package per word
-    if (cd "$base" && go test -count=1 -run "^(${tests})\$" $pkgs); then
-      checks[bugfix-fails-on-base]=fail
-      not_done "the new tests pass without the fix"
-    else
+    git -C "$TARGET" diff --cached --binary HEAD -- '*_test.go' '*testdata/*' > "$logdir/tests.patch"
+    git -C "$base" apply "$logdir/tests.patch"
+    as_verifier bugfix-base "$base" go test -json -count=1 -run "^(${tests})\$" "${pkgs[@]}" || true
+    text_of "$logdir/bugfix-base.log" | tee "$logdir/bugfix-base.txt"
+    if jq -eR --arg re "^(${tests})(/|\$)" 'fromjson? | select(.Action == "fail" and (.Test // "" | test($re)))' \
+      "$logdir/bugfix-base.log" > /dev/null; then
       checks[bugfix-fails-on-base]=pass
+    else
+      checks[bugfix-fails-on-base]=fail
+      tails[bugfix-fails-on-base]=$(tail -n 60 "$logdir/bugfix-base.txt")
+      not_done "the new or changed tests don't fail as tests on the base commit (a build failure doesn't count)"
     fi
     echo "::endgroup::"
-    # shellcheck disable=SC2086 # one package per word
-    run_check bugfix-passes-with-fix go test -count=1 -run "^(${tests})\$" $pkgs
   fi
 fi
 
-run_check build go build ./...
-run_check test go test -count=1 ./...
-run_check lint golangci-lint run
-# Mirrors CI's check-diff job: the worktree must match the applied change.
-run_check generated sh -c 'go mod tidy && go generate ./... && git diff --exit-code'
+echo "::group::test"
+rc=0
+as_verifier test "$TARGET" go test -json -count=1 ./... || rc=$?
+text_of "$logdir/test.log" | tee "$logdir/test.txt"
+echo "::endgroup::"
+record test "$rc" "$logdir/test.txt"
+if [ -n "$tests" ]; then
+  missing=""
+  for t in ${tests//|/ }; do
+    jq -eR --arg t "$t" 'fromjson? | select(.Action == "pass" and .Test == $t)' "$logdir/test.log" > /dev/null || missing+=" $t"
+  done
+  if [ -z "$missing" ]; then
+    checks[bugfix-passes-with-fix]=pass
+  else
+    checks[bugfix-passes-with-fix]=fail
+    not_done "with the fix, these tests didn't pass:${missing}"
+  fi
+fi
 
 finish

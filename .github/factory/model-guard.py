@@ -1,0 +1,123 @@
+"""The VM's only way to the model: checks each request, then hands it to the
+key-holding Caddy proxy on 127.0.0.1:8788 and streams the answer back.
+
+--max-turns is counted by the CLI inside the VM, so on its own it bounds a
+well-behaved agent only. This guard is what bounds a steered one that calls
+the endpoint itself: only POST /v1/messages, only the configured model,
+max_tokens at most MAX_TOKENS, at most MAX_REQUESTS requests per job (retries
+included), bodies at most 32 MiB. Anything else gets an error and a log line.
+It holds no key.
+
+Env: MODEL, MAX_TOKENS, MAX_REQUESTS. Logs one line per request to stderr:
+never the body.
+"""
+
+import http.client
+import json
+import os
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
+
+MODEL = os.environ["MODEL"]
+MAX_TOKENS = int(os.environ["MAX_TOKENS"])
+MAX_REQUESTS = int(os.environ["MAX_REQUESTS"])
+MAX_BODY = 32 << 20
+# Hop-by-hop headers belong to each connection, not to the request.
+HOP = {"connection", "keep-alive", "transfer-encoding", "te", "upgrade", "proxy-connection", "host", "content-length"}
+
+lock = threading.Lock()
+count = 0
+
+
+def log(msg):
+    print("guard: " + msg, file=sys.stderr, flush=True)
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def refuse(self, code, why):
+        log("refused %s %s: %s" % (self.command, urlsplit(self.path).path, why))
+        body = json.dumps({"type": "error", "error": {"type": "permission_error", "message": "factory guard: " + why}}).encode()
+        self.send_response(code)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(body)))
+        self.send_header("connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        self.refuse(403, "only POST /v1/messages")
+
+    do_HEAD = do_PUT = do_DELETE = do_PATCH = do_GET
+
+    def do_POST(self):
+        global count
+        if urlsplit(self.path).path != "/v1/messages":
+            return self.refuse(403, "only POST /v1/messages")
+        length = int(self.headers.get("content-length") or 0)
+        if length > MAX_BODY:
+            return self.refuse(413, "body over %d bytes" % MAX_BODY)
+        raw = self.rfile.read(length)
+        try:
+            body = json.loads(raw)
+            model, max_tokens = body.get("model"), body.get("max_tokens")
+        except (ValueError, AttributeError):
+            return self.refuse(400, "body isn't a JSON object")
+        if model != MODEL:
+            return self.refuse(403, "model %r isn't %r" % (model, MODEL))
+        if not isinstance(max_tokens, int) or max_tokens > MAX_TOKENS:
+            return self.refuse(403, "max_tokens %r is over %d" % (max_tokens, MAX_TOKENS))
+        # Only requests that would reach the model count; a refused one costs
+        # nothing.
+        with lock:
+            count += 1
+            n = count
+        if n > MAX_REQUESTS:
+            return self.refuse(403, "request %d is past this job's cap of %d" % (n, MAX_REQUESTS))
+        log("request %d/%d model=%s max_tokens=%d stream=%s" % (n, MAX_REQUESTS, model, max_tokens, body.get("stream")))
+
+        headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
+        up = http.client.HTTPConnection("127.0.0.1", 8788, timeout=900)
+        try:
+            up.request("POST", self.path, raw, headers)
+            resp = up.getresponse()
+            self.send_response(resp.status, resp.reason)
+            length = resp.getheader("content-length")
+            for k, v in resp.getheaders():
+                if k.lower() not in HOP:
+                    self.send_header(k, v)
+            self.send_header("connection", "close")
+            # A streamed answer has no length, so it goes out chunked, chunk
+            # by chunk as it arrives: the CLI reads events as they come.
+            if length is not None:
+                self.send_header("content-length", length)
+            else:
+                self.send_header("transfer-encoding", "chunked")
+            self.end_headers()
+            while True:
+                chunk = resp.read1(65536)
+                if not chunk:
+                    break
+                if length is None:
+                    self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
+                else:
+                    self.wfile.write(chunk)
+                self.wfile.flush()
+            if length is None:
+                self.wfile.write(b"0\r\n\r\n")
+            if resp.status >= 400:
+                log("request %d: upstream answered %d" % (n, resp.status))
+        except OSError as e:
+            log("request %d: upstream failed: %s" % (n, e))
+        finally:
+            up.close()
+            self.close_connection = True
+
+
+ThreadingHTTPServer(("0.0.0.0", 8787), Handler).serve_forever()

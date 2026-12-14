@@ -58,7 +58,7 @@ Write one JSON object:
 }
 ```
 
-- `severity` is `blocking` when you think the change shouldn't merge until the question is answered, and `suggestion` otherwise. Only blocking findings send the change back for another round.
+- `severity` is `blocking` when you think the change shouldn't merge until the question is answered, and `suggestion` otherwise, spelled exactly that way in lower case. Only blocking findings send the change back for another round. Any other value, or a finding missing a field, fails the review.
 - `question` is a question, one or two sentences, that says what you saw and where. Don't write the fix for the agent.
 - `line` is a line in the new version of the file, or 0 when the finding is about the whole file.
 - An empty list is a fine result.

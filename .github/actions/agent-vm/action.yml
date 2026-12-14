@@ -17,11 +17,23 @@ inputs:
   diff:
     description: review and fix, the change so far
     default: ""
+  prev-diff:
+    description: review after a fix round, the change before that round
+    default: ""
+  prev-findings:
+    description: review after a fix round, the earlier review's findings.json
+    default: ""
+  fix-notes:
+    description: review after a fix round, that round's summary.md
+    default: ""
   findings:
-    description: fix, the review's findings.json
+    description: fix after a review, the review's findings.json
+    default: ""
+  checks:
+    description: fix after a failed verify, its verdict.json
     default: ""
   max-turns:
-    description: The agent's turn cap
+    description: The agent's turn cap. The proxy allows three model requests per turn.
     required: true
   timeout-minutes:
     description: The agent's own time limit inside the VM
@@ -36,7 +48,7 @@ inputs:
     description: Empty for stub runs
     default: ""
   stub:
-    description: Empty for a real model, or a stub-model.py scenario (ok, retry, fail)
+    description: Empty for a real model, or a stub-model.py scenario (ok, verify-fail, retry, fail)
     default: ""
 
 outputs:
@@ -66,22 +78,33 @@ runs:
         MAX_TURNS: ${{ inputs.max-turns }}
         AGENT_TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
         DIFF: ${{ inputs.diff }}
+        PREV_DIFF: ${{ inputs.prev-diff }}
+        PREV_FINDINGS: ${{ inputs.prev-findings }}
+        FIX_NOTES: ${{ inputs.fix-notes }}
         FINDINGS: ${{ inputs.findings }}
+        CHECKS: ${{ inputs.checks }}
         ROLE: ${{ inputs.role }}
       run: bash .github/factory/prepare.sh "$ROLE"
 
-    # The only step that sees the key. It ends up in the proxy container's
-    # environment, which the VM can't reach.
+    # The only step that sees the key. It ends up in the Caddy container's
+    # environment, which the VM can't reach; the guard the VM talks to never
+    # has it.
     - name: Start the model proxy
       shell: bash
       env:
         FACTORY: ${{ github.workspace }}
+        MODEL: ${{ inputs.model }}
         MODEL_API_FORMAT: ${{ inputs.model-api-format }}
         MODEL_BASE_URL: ${{ inputs.model-base-url }}
         MODEL_API_KEY: ${{ inputs.model-api-key }}
+        MAX_TURNS: ${{ inputs.max-turns }}
         STUB_SCENARIO: ${{ inputs.stub }}
         STUB_ROLE: ${{ inputs.role }}
-      run: bash .github/factory/proxy.sh
+      run: |
+        # max_tokens: at most 64000 per request; the guard log shows what the
+        # CLI asks for. Requests: three per turn, which leaves room for the
+        # CLI's own retries and side calls.
+        MAX_TOKENS=64000 MAX_REQUESTS=$((MAX_TURNS * 3)) bash .github/factory/proxy.sh
 
     - name: Run the agent in the VM
       shell: bash
@@ -101,16 +124,23 @@ runs:
         OUT: ${{ runner.temp }}/out
         STUB_SCENARIO: ${{ inputs.stub }}
       run: |
+        echo "::group::model guard log"
+        cat "${RUNNER_TEMP}/model-guard.log" || true
+        echo "::endgroup::"
         if [ -n "$STUB_SCENARIO" ]; then
           echo "::group::stub model requests"
           cat "${RUNNER_TEMP}/stub-model.log" || true
           echo "::endgroup::"
         fi
-        echo "finished=$(jq -r '.finished == true' "${OUT}/result.json")" >> "$GITHUB_OUTPUT"
+        finished=$(jq -r '.finished == true' "${OUT}/result.json")
+        echo "finished=${finished}" >> "$GITHUB_OUTPUT"
+        # take-out.sh kept findings.json only if it's valid, and run-agent
+        # only finishes a review whose findings all have a known severity.
+        # A jq failure here fails the step rather than counting zero.
         blocking=0
-        if [ -s "${OUT}/findings.json" ]; then
-          blocking=$(jq '[.findings[]? | select(.severity == "blocking")] | length' "${OUT}/findings.json" || echo 0)
+        if [ "$finished" = true ] && [ -f "${OUT}/findings.json" ]; then
+          blocking=$(jq '[.findings[] | select(.severity == "blocking")] | length' "${OUT}/findings.json")
         fi
         echo "blocking=${blocking}" >> "$GITHUB_OUTPUT"
-        echo "### $(jq -r .role "${OUT}/result.json" 2>/dev/null || echo agent): finished=$(jq -r .finished "${OUT}/result.json"), blocking findings=${blocking}" >> "$GITHUB_STEP_SUMMARY"
-        jq -r 'to_entries[] | "- \(.key): \(.value)"' "${OUT}/result.json" >> "$GITHUB_STEP_SUMMARY" || true
+        echo "### $(jq -r '.role // "agent"' "${OUT}/result.json"): finished=${finished}, blocking findings=${blocking}" >> "$GITHUB_STEP_SUMMARY"
+        jq -r 'to_entries[] | "- \(.key): \(.value)"' "${OUT}/result.json" >> "$GITHUB_STEP_SUMMARY"

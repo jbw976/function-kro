@@ -55,14 +55,4 @@ rc=0
 echo "::endgroup::"
 echo "VM exited (pipeline status ${rc})"
 
-# Only the files the contract names leave the VM's tar. A missing result.json
-# means the run didn't finish, and the next job treats it that way.
-mkdir -p "$OUT"
-for f in result.json diff.patch summary.md findings.json; do
-  tar -xf "$vmdir/out.tar" -C "$OUT" "./$f" 2> /dev/null || true
-done
-ls -l "$OUT"
-if [ ! -s "$OUT/result.json" ]; then
-  echo '{"finished": false, "subtype": "no result from the VM"}' > "$OUT/result.json"
-fi
-cat "$OUT/result.json"
+bash "$FACTORY/.github/factory/take-out.sh" "$vmdir/out.tar" "$OUT"

@@ -37,7 +37,11 @@ base_url=$(jq -r .base_url "$cfg")
 private=/work/private
 agent_out=/work/agent-out
 mkdir -p "$private" "$agent_out" /work/home /work/tmp /work/go /work/gocache "$out"
-chmod 700 "$private"
+chmod 700 "$private" "$out"
+# The agent owns the repo, .git included, so it can set any git config, hook
+# or attribute there. We keep our own copy of the git dir, taken before the
+# agent starts, and take the diff with it (pristine_git below).
+cp -a "$repo/.git" "$private/git"
 chown -R agent "$repo" "$agent_out" /work/home /work/tmp /work/go /work/gocache
 
 agent_version=$("$AGENT_CLI" --version 2>/dev/null | head -n1 || true)
@@ -54,12 +58,16 @@ else
   # billed server-side tool, and WebFetch's domain check goes straight to
   # api.anthropic.com instead of through the proxy. The VM holds no key, so
   # that call could only leak a hostname, but there's no reason to allow it.
-  # The key in the VM is a placeholder: the proxy replaces it.
+  # The key in the VM is a placeholder: the proxy replaces it. Every model
+  # alias points at the one model the proxy accepts, so background calls
+  # don't ask for another and get refused.
   timeout --kill-after=30s "${timeout_minutes}m" \
     runuser -u agent -- env -i -C "$repo" \
     HOME=/work/home PATH="$PATH" TMPDIR=/work/tmp LANG=C.UTF-8 \
     GOPATH=/work/go GOCACHE=/work/gocache GOTOOLCHAIN=auto GOFLAGS=-buildvcs=false CGO_ENABLED=0 \
     ANTHROPIC_BASE_URL="$base_url" ANTHROPIC_API_KEY=placeholder-the-proxy-adds-the-key \
+    ANTHROPIC_DEFAULT_HAIKU_MODEL="$model" ANTHROPIC_DEFAULT_SONNET_MODEL="$model" \
+    ANTHROPIC_DEFAULT_OPUS_MODEL="$model" ANTHROPIC_SMALL_FAST_MODEL="$model" CLAUDE_CODE_SUBAGENT_MODEL="$model" \
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 \
     AGENT_OUT="$agent_out" \
     "$AGENT_CLI" -p --model "$model" --max-turns "$max_turns" --output-format json \
@@ -104,11 +112,36 @@ copy_out() {
   return 1
 }
 
+# pristine_git runs git as root on the agent's files with nothing the agent
+# wrote as config: our own git dir (so the agent's .git/config, hooks and
+# fsmonitor are never read), no system or global config, attributes from the
+# baseline tree rather than the agent's .gitattributes, and hooks and
+# fsmonitor off besides. Filters, diff drivers and textconv all need config,
+# so none of them can run. git never follows a symlink in the work tree; it
+# records it, and verify rejects symlinks.
+pristine_git() {
+  env -i PATH="$PATH" HOME=/nonexistent GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+    timeout 300 git --git-dir="$private/git" --work-tree="$repo" --attr-source=factory-baseline \
+    -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.untrackedCache=false "$@"
+}
+
+# The findings format the review skill gives, checked strictly: a finding
+# that doesn't match fails the run rather than being counted as non-blocking.
+findings_ok() {
+  jq -e '(.findings | type == "array") and (.findings | length <= 50)
+    and all(.findings[]; type == "object"
+      and (.severity == "blocking" or .severity == "suggestion")
+      and (.question | type == "string" and length > 0)
+      and (.file | type == "string") and (.line | type == "number"))' "$1" > /dev/null 2>&1
+}
+
 output_ok=false
 case $role in
   work | fix)
-    git -c safe.directory='*' -C "$repo" add -A
-    git -c safe.directory='*' -C "$repo" diff --cached --binary factory-baseline > "$out/diff.patch"
+    if ! { pristine_git add -A && pristine_git diff --cached --binary factory-baseline > "$out/diff.patch"; }; then
+      echo "factory: taking the diff failed"
+      rm -f "$out/diff.patch"
+    fi
     copy_out summary.md || echo "factory: no summary.md"
     if [ -s "$out/diff.patch" ]; then
       output_ok=true
@@ -117,10 +150,13 @@ case $role in
     fi
     ;;
   review)
-    if copy_out findings.json && jq -e '.findings | type == "array"' "$out/findings.json" > /dev/null 2>&1; then
+    if ! copy_out findings.json; then
+      echo "factory: no findings.json"
+    elif findings_ok "$out/findings.json"; then
       output_ok=true
     else
-      echo "factory: no valid findings.json"
+      echo "factory: findings.json doesn't match the format: each finding needs file, line, a question and a severity of exactly blocking or suggestion"
+      rm "$out/findings.json"
     fi
     ;;
   *)

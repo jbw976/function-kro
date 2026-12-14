@@ -112,9 +112,12 @@ jobs:
           sfx="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           repo="repos/${GITHUB_REPOSITORY}"
           out="${RUNNER_TEMP}/out.txt"
-          # "does not allow updates" is how GitHub's UI words a PR merge blocked
-          # by the update rule. The API's wording is unverified.
-          ruleset_re='GH013|repository rule violation|ruleset|does not allow updates'
+          # GitHub doesn't word every ruleset refusal the same way. Renames say
+          # "repository rules do not permit", and creating a ref through the API
+          # says only "Reference update failed", which the repo's rule suites
+          # log records as a ruleset failure. The preflight has already checked
+          # the rules exist, so that generic message is safe to count here.
+          ruleset_re='GH013|repository rule|ruleset|does not allow updates|Reference update failed'
           run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           rows=""
           mismatches=0

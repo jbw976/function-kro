@@ -47,7 +47,7 @@ done | jq -s --arg issue "$ISSUE" --arg type "$TYPE" --arg model "$MODEL" --arg 
   --argjson fix_rounds "$fix_rounds" \
   '{issue: ($issue | tonumber), type: $type, model: $model, agent: "claude-code", run: $url,
     fix_rounds: $fix_rounds, turns: (map(.num_turns // 0) | add),
-    cost_usd: (map(.total_cost_usd // 0) | add), runs: .}')
+    cost_usd: (map(.total_cost_usd // 0) | add * 10000 | round / 10000), runs: .}')
 
 # The agent's summary is untrusted text. It's capped, and HTML comment
 # openers are escaped so it can't forge or hide the ledger block.

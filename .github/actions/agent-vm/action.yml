@@ -1,0 +1,116 @@
+name: Agent VM
+description: >-
+  Runs one agent job (work, review or fix) in the Firecracker VM, with the
+  model key held by a proxy on the runner. Expects the factory checkout at the
+  workspace root and the base commit at target/.
+
+inputs:
+  role:
+    description: work, review or fix
+    required: true
+  type:
+    description: The issue's type label
+    required: true
+  task:
+    description: Path to task.md from the gate
+    required: true
+  diff:
+    description: review and fix, the change so far
+    default: ""
+  findings:
+    description: fix, the review's findings.json
+    default: ""
+  max-turns:
+    description: The agent's turn cap
+    required: true
+  timeout-minutes:
+    description: The agent's own time limit inside the VM
+    required: true
+  model:
+    required: true
+  model-base-url:
+    required: true
+  model-api-format:
+    required: true
+  model-api-key:
+    description: Empty for stub runs
+    default: ""
+  stub:
+    description: Empty for a real model, or a stub-model.py scenario (ok, retry, fail)
+    default: ""
+
+outputs:
+  finished:
+    description: true when result.json says the agent finished
+    value: ${{ steps.result.outputs.finished }}
+  blocking:
+    description: review, the number of blocking findings
+    value: ${{ steps.result.outputs.blocking }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install Nix
+      uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32
+
+    - name: Prepare the job
+      shell: bash
+      env:
+        FACTORY: ${{ github.workspace }}
+        TARGET: ${{ github.workspace }}/target
+        JOB: ${{ runner.temp }}/job
+        TASK: ${{ inputs.task }}
+        TYPE: ${{ inputs.type }}
+        MODEL: ${{ inputs.model }}
+        MODEL_API_FORMAT: ${{ inputs.model-api-format }}
+        MAX_TURNS: ${{ inputs.max-turns }}
+        AGENT_TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
+        DIFF: ${{ inputs.diff }}
+        FINDINGS: ${{ inputs.findings }}
+        ROLE: ${{ inputs.role }}
+      run: bash .github/factory/prepare.sh "$ROLE"
+
+    # The only step that sees the key. It ends up in the proxy container's
+    # environment, which the VM can't reach.
+    - name: Start the model proxy
+      shell: bash
+      env:
+        FACTORY: ${{ github.workspace }}
+        MODEL_API_FORMAT: ${{ inputs.model-api-format }}
+        MODEL_BASE_URL: ${{ inputs.model-base-url }}
+        MODEL_API_KEY: ${{ inputs.model-api-key }}
+        STUB_SCENARIO: ${{ inputs.stub }}
+        STUB_ROLE: ${{ inputs.role }}
+      run: bash .github/factory/proxy.sh
+
+    - name: Run the agent in the VM
+      shell: bash
+      env:
+        FACTORY: ${{ github.workspace }}
+        JOB: ${{ runner.temp }}/job
+        OUT: ${{ runner.temp }}/out
+        # Boot, setup and taking the diff on top of the agent's own limit.
+        VM_TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
+      run: |
+        VM_TIMEOUT_MINUTES=$((VM_TIMEOUT_MINUTES + 5)) bash .github/factory/vm-run.sh
+
+    - name: Read the result
+      id: result
+      shell: bash
+      env:
+        OUT: ${{ runner.temp }}/out
+        STUB_SCENARIO: ${{ inputs.stub }}
+      run: |
+        if [ -n "$STUB_SCENARIO" ]; then
+          echo "::group::stub model requests"
+          cat "${RUNNER_TEMP}/stub-model.log" || true
+          echo "::endgroup::"
+        fi
+        echo "finished=$(jq -r '.finished == true' "${OUT}/result.json")" >> "$GITHUB_OUTPUT"
+        blocking=0
+        if [ -s "${OUT}/findings.json" ]; then
+          blocking=$(jq '[.findings[]? | select(.severity == "blocking")] | length' "${OUT}/findings.json" || echo 0)
+        fi
+        echo "blocking=${blocking}" >> "$GITHUB_OUTPUT"
+        echo "### $(jq -r .role "${OUT}/result.json" 2>/dev/null || echo agent): finished=$(jq -r .finished "${OUT}/result.json"), blocking findings=${blocking}" >> "$GITHUB_STEP_SUMMARY"
+        jq -r 'to_entries[] | "- \(.key): \(.value)"' "${OUT}/result.json" >> "$GITHUB_STEP_SUMMARY" || true

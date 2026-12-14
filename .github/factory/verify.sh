@@ -48,7 +48,7 @@ run_check() {
 
 # A missing or unfinished result is never done, whatever else is there.
 if ! jq -e '.finished == true' "$RESULT" > /dev/null 2>&1; then
-  not_done "the agent didn't finish ($(jq -r '.subtype // "no result.json"' "$RESULT" 2> /dev/null || echo "no result.json"))"
+  not_done "the agent didn't finish ($(jq -r '"exit \(.exit_code), subtype \(.subtype), is_error \(.is_error)"' "$RESULT" 2> /dev/null || echo "no result.json"))"
   finish
 fi
 if [ ! -s "$DIFF" ]; then

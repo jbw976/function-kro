@@ -80,12 +80,18 @@ tail -n 20 "$private/cli.err" 2>/dev/null || true
 # never finished.
 cli() { jq -r "$1" "$private/cli.json" 2>/dev/null || echo null; }
 subtype=$(cli '.subtype // "missing"')
-is_error=$(cli '.is_error // true')
+# Not `// true`: jq's // also replaces false.
+is_error=$(cli 'if .is_error == false then false else true end')
 num_turns=$(cli '.num_turns // 0')
 cost=$(cli '.total_cost_usd // 0')
 duration_ms=$(cli '.duration_ms // 0')
 denials=$(cli '(.permission_denials // []) | length')
 [ "$subtype" = null ] && subtype=missing
+# On an error the CLI's final text is its error message, which is what says
+# why. It's capped so a model reply can't spill into the log.
+if [ "$is_error" != false ] || [ "$subtype" != success ]; then
+  echo "factory: cli reported an error: $(cli '.result // ""' | head -c 300)"
+fi
 
 # copy_out <name> copies one file the agent wrote, capped at 1 MiB. A symlink
 # or anything else odd is left behind.

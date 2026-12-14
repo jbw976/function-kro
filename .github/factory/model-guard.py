@@ -1,12 +1,14 @@
 """The VM's only way to the model: checks each request, then hands it to the
 key-holding Caddy proxy on 127.0.0.1:8788 and streams the answer back.
 
---max-turns is counted by the CLI inside the VM, so on its own it bounds a
-well-behaved agent only. This guard is what bounds a steered one that calls
-the endpoint itself: only POST /v1/messages, only the configured model,
-max_tokens at most MAX_TOKENS, at most MAX_REQUESTS requests per job (retries
-included), bodies at most 32 MiB. Anything else gets an error and a log line.
-It holds no key.
+--max-turns is counted by the CLI inside the VM, so it limits only an agent
+that doesn't call the endpoint itself. This guard limits what any request can
+ask for: only POST /v1/messages, only the configured model, max_tokens at
+most MAX_TOKENS, at most MAX_REQUESTS requests per job (retries included),
+bodies at most 32 MiB, no server-side tools, and only the anthropic-beta
+values the CLI sends in a normal run. It doesn't limit input size within
+the body cap, so a request's input cost depends on the model's context
+window. Anything else gets an error and a log line. It holds no key.
 
 Env: MODEL, MAX_TOKENS, MAX_REQUESTS. Logs one line per request to stderr:
 never the body.
@@ -24,6 +26,19 @@ MODEL = os.environ["MODEL"]
 MAX_TOKENS = int(os.environ["MAX_TOKENS"])
 MAX_REQUESTS = int(os.environ["MAX_REQUESTS"])
 MAX_BODY = 32 << 20
+# What Claude Code 2.1.337 sent in every request of a stub run (run
+# 49348405939, the guard's log). A CLI bump that adds one shows up as a
+# refused request naming it.
+BETAS = {
+    "claude-code-20250219",
+    "interleaved-thinking-2025-05-14",
+    "context-management-2025-06-27",
+    "per-turn-control-2026-07-01",
+    "mid-conversation-tool-changes-2026-07-01",
+    "thinking-token-count-2026-05-13",
+    "advanced-tool-use-2025-11-20",
+    "effort-2025-11-24",
+}
 # Hop-by-hop headers belong to each connection, not to the request.
 HOP = {"connection", "keep-alive", "transfer-encoding", "te", "upgrade", "proxy-connection", "host", "content-length"}
 
@@ -81,8 +96,9 @@ class Handler(BaseHTTPRequestHandler):
                          for t in tools if not isinstance(t, dict) or t.get("type") not in (None, "custom")})
         if server:
             return self.refuse(403, "server-side tools %s" % ", ".join(server))
-        betas = self.headers.get("anthropic-beta", "")
-        log("betas=%s" % betas)
+        betas = {b.strip() for h in self.headers.get_all("anthropic-beta") or [] for b in h.split(",") if b.strip()}
+        if betas - BETAS:
+            return self.refuse(403, "anthropic-beta %s" % ", ".join(sorted(betas - BETAS)))
         # Only requests that would reach the model count; a refused one costs
         # nothing.
         with lock:

@@ -1,4 +1,4 @@
-You are reviewing a change an agent made to function-kro for the GitHub issue at the end of this prompt. The change is the last commit: read it with `git diff HEAD~1`. Its checks (build, tests, lint, generated code) have already passed, so look for what they can't catch.
+You are reviewing a change an agent made to function-kro for the GitHub issue at the end of this prompt. The change is the last commit: read it with `git diff --text HEAD~1`. Its checks (build, tests, lint, generated code) have already passed, so look for what they can't catch.
 
 Follow the review skill in `.claude/skills/review/SKILL.md`. Read it first; it has the rules to check against and the format for findings.
 

@@ -9,8 +9,8 @@
 # The agent's code must not be able to change any verdict but its own. So:
 # - The path and content rules run first, before anything builds.
 # - build, lint and go mod tidy run as the runner user. None of them executes
-#   code from the diff, and the diff can't change the lint config or add a
-#   //go:generate line.
+#   code from the diff, and the diff can't change the lint config, add a
+#   //go:generate line or change .gitattributes.
 # - Every check that executes code from the diff (go test, the bugfix check
 #   on the base commit) or could if a dependency changed (go generate) runs
 #   as `verifier`, a user with no sudo, in its own copy of the tree with its
@@ -106,29 +106,47 @@ if ! jq -e '.finished == true' "$RESULT" > /dev/null 2>&1; then
   stop_unfixable "the agent didn't finish ($(jq -r '"exit \(.exit_code), subtype \(.subtype), is_error \(.is_error)"' "$RESULT" 2> /dev/null || echo "no result.json"))"
 fi
 [ -s "$DIFF" ] || stop_unfixable "empty diff"
+# The base's lint config, found before the diff is applied. The diff can't add
+# another (path rules below), and lint is pointed at this one explicitly.
+lint_config=$(git -C "$TARGET" ls-files ':(glob).golangci.*' | head -n1)
 git -C "$TARGET" update-index -q --refresh || true
 git -C "$TARGET" apply --index "$DIFF" || stop_unfixable "the diff doesn't apply to the base commit"
 
-# Path rules. --no-renames lists both sides of a rename. The lint config is
-# the base's, so a diff can't turn linters off.
-paths=$(git -C "$TARGET" diff --cached --name-only --no-renames HEAD)
+# tdiff reads the staged change as plain text whatever attributes say, so no
+# .gitattributes can render a Go file as binary or run a diff driver.
+empty_tree=$(git -C "$TARGET" hash-object -t tree /dev/null)
+tdiff() {
+  git -C "$TARGET" -c core.attributesFile=/dev/null --attr-source="$empty_tree" \
+    diff --cached --text --no-ext-diff --no-textconv "$@"
+}
+
+# Path rules. --no-renames lists both sides of a rename. A lint config of any
+# extension would override the base's, and a .gitattributes changes how the
+# change reads in a diff, so the diff may touch neither.
+paths=$(tdiff --name-only --no-renames HEAD)
 echo "changed paths:"
 echo "$paths"
-bad=$(grep -E '^\.github/|(^|/)\.claude/|(^|/)(AGENTS|CLAUDE)\.md$|(^|/)\.golangci\.ya?ml$' <<< "$paths" || true)
+bad=$(grep -E '^\.github/|(^|/)\.claude/|(^|/)(AGENTS|CLAUDE)\.md$|(^|/)\.golangci\.[^/]*$|(^|/)\.gitattributes$' <<< "$paths" || true)
 [ -z "$bad" ] || not_done "changes paths the agent may not touch: $(tr '\n' ' ' <<< "$bad")"
 # Symlinks and submodules could point a later step somewhere the path rules
 # never looked.
-if git -C "$TARGET" diff --cached --summary HEAD | grep -Eq 'mode 120000|mode 160000'; then
+if tdiff --summary HEAD | grep -Eq 'mode 120000|mode 160000'; then
   not_done "adds a symlink or submodule"
 fi
 # go generate runs only the base's directives, so the generated-code check
 # compares against the tools the repo already uses.
-if git -C "$TARGET" diff --cached HEAD | grep -E '^[-+]' | grep -vE '^(\+\+\+|---) ' | grep -q '//go:generate'; then
+if tdiff HEAD | grep -E '^[-+]' | grep -vE '^(\+\+\+|---) ' | grep -q '//go:generate'; then
   not_done "adds, changes or removes a //go:generate line"
 fi
 if [ "$TYPE" = type:test ]; then
   bad=$(grep -Ev '_test\.go$|(^|/)testdata/' <<< "$paths" || true)
   [ -z "$bad" ] || not_done "type:test may change only *_test.go and testdata/, but changes: $(tr '\n' ' ' <<< "$bad")"
+fi
+# A go.mod replace would make the base's own go:generate directives build code
+# from the diff. type:deps has to change go.mod, so it keeps that gap.
+if [ "$TYPE" = type:bugfix ]; then
+  bad=$(grep -E '^go\.(mod|sum)$' <<< "$paths" || true)
+  [ -z "$bad" ] || not_done "type:bugfix may not change go.mod or go.sum"
 fi
 if [ "$TYPE" = type:deps ]; then
   # Our checks cover the CI jobs a Renovate PR fails on. A failing check we
@@ -143,8 +161,14 @@ if [ "$TYPE" = type:deps ]; then
 fi
 [ "${#reasons[@]}" -eq 0 ] || finish
 
-# The verifier user, and proof it can't write what we record verdicts in.
+# The verifier user, and proof it has no sudo and can't write what we record
+# verdicts in.
 id verifier > /dev/null 2>&1 || sudo useradd --create-home verifier
+if sudo -u verifier sudo -n true > /dev/null 2>&1; then
+  echo "::error::verifier can use sudo; refusing to run the agent's code"
+  exit 1
+fi
+echo "verifier has no sudo"
 for f in "$GITHUB_OUTPUT" "$logdir" "$(dirname "$VERDICT")"; do
   if sudo -u verifier test -w "$f"; then
     echo "::error::verifier can write ${f}; refusing to run the agent's code"
@@ -154,7 +178,7 @@ done
 
 # Checks that execute nothing from the diff.
 runner_check build env CGO_ENABLED=0 go build ./...
-runner_check lint env CGO_ENABLED=0 golangci-lint run
+runner_check lint env CGO_ENABLED=0 golangci-lint run ${lint_config:+--config "$lint_config"}
 # Mirrors the first half of CI's check-diff job.
 runner_check tidy sh -c 'go mod tidy && git diff --exit-code go.mod go.sum'
 # Fill the module cache for the verifier checks: everything the build, the
@@ -193,10 +217,10 @@ text_of() { jq -rR 'fromjson? | select(.Action == "output") | .Output' "$1" | se
 # the whole change.
 tests=""
 if [ "$TYPE" = type:bugfix ]; then
-  tdiff=$(git -C "$TARGET" diff --cached -U0 HEAD -- '*_test.go')
+  tdiff_tests=$(tdiff -U0 HEAD -- '*_test.go')
   tests=$( {
-    grep -oE '^\+func (Test[A-Za-z0-9_]*)\(' <<< "$tdiff" | sed -E 's/^\+func (Test[A-Za-z0-9_]*)\(/\1/'
-    grep -oE '^@@ .* @@ func (Test[A-Za-z0-9_]*)\(' <<< "$tdiff" | sed -E 's/.*func (Test[A-Za-z0-9_]*)\(/\1/'
+    grep -oE '^\+func (Test[A-Za-z0-9_]*)\(' <<< "$tdiff_tests" | sed -E 's/^\+func (Test[A-Za-z0-9_]*)\(/\1/'
+    grep -oE '^@@ .* @@ func (Test[A-Za-z0-9_]*)\(' <<< "$tdiff_tests" | sed -E 's/.*func (Test[A-Za-z0-9_]*)\(/\1/'
   } | sort -u | paste -sd '|')
   mapfile -t pkgs < <(git -C "$TARGET" diff --cached --name-only HEAD -- '*_test.go' | xargs -r -n1 dirname | sort -u | sed 's|^|./|')
   if [ -z "$tests" ]; then

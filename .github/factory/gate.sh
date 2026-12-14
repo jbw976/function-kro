@@ -7,9 +7,9 @@
 # label, then stop; for testing the refusal path), GITHUB_OUTPUT.
 #
 # Everything is read from the API at run time, never from the event payload:
-# who applied agent-ready, who edited the body or title after that, and which
-# comments come from people we trust. "Trusted" means write access or higher
-# on this repo.
+# who wrote the issue, who applied agent-ready, who edited the body or title
+# after that, and which comments come from people we trust. "Trusted" means
+# write access or higher on this repo.
 set -euo pipefail
 
 owner=${REPO%/*}
@@ -46,7 +46,7 @@ trusted() {
 query='query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     issue(number: $number) {
-      state title body createdAt
+      state title body createdAt author { login }
       labels(first: 100) { nodes { name } }
       timelineItems(last: 100, itemTypes: [LABELED_EVENT, RENAMED_TITLE_EVENT]) {
         totalCount
@@ -85,6 +85,8 @@ if [ -n "${GATE_AS:-}" ]; then
 fi
 echo "agent-ready applied by ${labeler} at ${label_at}"
 trusted "$labeler" || stop "agent-ready was applied by ${labeler}, who doesn't have write access"
+author=$(jq -r '.author.login // empty' "$issue_json")
+trusted "$author" || stop "the issue was written by ${author:-a deleted account}, who doesn't have write access"
 
 # A body or title change after the approval has to come from someone trusted,
 # or a stranger could swap the task once a maintainer approved it.
@@ -112,15 +114,18 @@ if [ -n "${GATE_AS:-}" ]; then
 fi
 
 # The task: the body, which the maintainer approved with the label, and only
-# the comments whose author and last editor are trusted.
+# the comments whose author and last editor are trusted. HTML comments are
+# cut, an unclosed one to the end, because GitHub doesn't show them: the
+# agent reads only what the approving maintainer could see.
+visible='def visible: gsub("<!--[\\s\\S]*?-->"; "") | gsub("<!--[\\s\\S]*$"; "");'
 task=$OUT/task.md
 {
-  printf '# %s\n\n%s\n' "$(jq -r .title "$issue_json")" "$(jq -r '.body // ""' "$issue_json")"
+  printf '# %s\n\n%s\n' "$(jq -r .title "$issue_json")" "$(jq -r "$visible"' .body // "" | visible' "$issue_json")"
   while IFS= read -r c; do
     author=$(jq -r '.author.login // ""' <<< "$c")
     editor=$(jq -r '.editor.login // ""' <<< "$c")
     if trusted "$author" && { [ -z "$editor" ] || trusted "$editor"; }; then
-      printf '\n## Comment from %s\n\n%s\n' "$author" "$(jq -r .body <<< "$c")"
+      printf '\n## Comment from %s\n\n%s\n' "$author" "$(jq -r "$visible"' .body | visible' <<< "$c")"
     else
       echo "left out a comment by ${author:-a deleted account}" >&2
     fi

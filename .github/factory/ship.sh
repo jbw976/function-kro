@@ -11,10 +11,10 @@
 #
 # Re-running is safe. The same artifacts give the same commit (fixed dates,
 # message from the artifacts), a branch that already holds the same tree is
-# left alone, and an open PR for the branch is updated rather than opened
-# again. A later run on the same issue with a different change adds one
-# commit on top of the existing agent/issue-<n>, so the push stays a
-# fast-forward and anything a maintainer pushed there is kept.
+# left alone, and an open PR from that branch is updated rather than opened
+# again. Ship never changes a branch whose content it didn't produce: if
+# agent/issue-<n> holds anything else (an earlier run's change, a
+# maintainer's commits), it stops and says so.
 set -euo pipefail
 
 branch=agent/issue-${ISSUE}
@@ -39,7 +39,9 @@ export GIT_AUTHOR_DATE
 export GIT_COMMITTER_DATE=$GIT_AUTHOR_DATE
 
 title=$(head -n1 "$TASK" | sed 's/^# //' | cut -c1-72)
-printf '%s\n\nWritten by the factory agent for issue #%s.\nRun: %s\n' "$title" "$ISSUE" "$RUN_URL" > "$OUT/commit-msg.txt"
+# The issue as a full URL: a bare #N would point at another issue once the
+# commit reaches upstream.
+printf '%s\n\nWritten by the factory agent for https://github.com/%s/issues/%s\nRun: %s\n' "$title" "$REPO" "$ISSUE" "$RUN_URL" > "$OUT/commit-msg.txt"
 git -C "$TARGET" config commit.gpgsign false
 git -C "$TARGET" apply --index "$RUNS/$FINAL/diff.patch"
 tree=$(git -C "$TARGET" write-tree)
@@ -57,11 +59,12 @@ if [ -z "$remote" ]; then
 elif [ "$(gh api "repos/${REPO}/git/commits/${remote}" --jq .tree.sha)" = "$tree" ]; then
   echo "${branch} is already at ${remote} with this change's tree; nothing to push."
 else
-  git -C "$TARGET" fetch --quiet --depth 1 "https://github.com/${REPO}.git" "refs/heads/${branch}"
-  push=$(git -C "$TARGET" commit-tree "$tree" -p "$remote" -F "$OUT/commit-msg.txt")
-  echo "${branch} is at ${remote} with a different tree; pushing ${push} on top of it."
+  echo "::error::${branch} already exists at ${remote} with different content (an earlier run's change, or commits a maintainer pushed). Ship doesn't change a branch it didn't produce. To ship this run, save anything you need from ${branch}, delete it, and re-run this job."
+  exit 1
 fi
-pr=$(gh pr list --repo "$REPO" --head "$branch" --state open --json url --jq '.[0].url // empty')
+# Only a PR whose head is this repo's branch is ours: anyone can open one from
+# a branch with the same name in their own fork.
+pr=$(gh api "repos/${REPO}/pulls?state=open&head=${REPO%%/*}:${branch}" --jq '.[0].html_url // empty')
 
 # The ledger: per-run facts in a hidden block, read back later from the PR.
 fix_rounds=$(find "$RUNS" -maxdepth 1 -name 'agent-fix-*' -type d | wc -l)
@@ -100,17 +103,18 @@ if [ "$FINAL" = agent-fix-2 ]; then
   reviews+=$'\n'"**Not reviewed again:** fix-2 changed the code after the last review, and the pipeline stops at two fix rounds, so no review has read this final version."$'\n'
 fi
 
-# The agent's summary is untrusted text. It's capped, HTML comment openers are
-# escaped so it can't forge or hide the ledger block, and @mentions get a
+# The agent's summary is untrusted text, so it goes below the lines the
+# factory writes. It's capped, every < is escaped so it can't open an HTML
+# block that hides what follows or forge the ledger, and @mentions get a
 # zero-width space so a PR can't ping anyone.
-summary=$(head -c 20000 "$RUNS/$FINAL/summary.md" 2> /dev/null | sed -e 's/<!--/\&lt;!--/g' -e 's/@\([A-Za-z0-9_-]\)/@\xe2\x80\x8b\1/g' || true)
+summary=$(head -c 20000 "$RUNS/$FINAL/summary.md" 2> /dev/null | sed -e 's/</\&lt;/g' -e 's/@\([A-Za-z0-9_-]\)/@\xe2\x80\x8b\1/g' || true)
 {
-  echo "${summary:-The agent wrote no summary.}"
-  echo
-  echo "Issue: #${ISSUE}"
+  echo "Issue: https://github.com/${REPO}/issues/${ISSUE}"
   echo "Run: ${RUN_URL}"
   echo
   printf '%s' "$reviews"
+  echo
+  echo "${summary:-The agent wrote no summary.}"
   echo
   echo "<!-- agent-ledger"
   echo "$ledger"

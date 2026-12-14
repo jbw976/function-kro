@@ -151,9 +151,6 @@ jobs:
     timeout-minutes: 40
     permissions:
       contents: read
-    env:
-      GOMODCACHE: /tmp/gomodcache
-      GOTOOLCHAIN: local
     outputs:
       pass: ${{ steps.verify.outputs.pass }}
       fixable: ${{ steps.verify.outputs.fixable }}
@@ -171,48 +168,14 @@ jobs:
           path: target
           persist-credentials: false
 
-      - name: Read the Go and lint versions from the base's CI
-        id: versions
-        run: bash .github/factory/versions.sh target/.github/workflows/ci.yml >> "$GITHUB_OUTPUT"
-
-      - name: Setup Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
-        with:
-          go-version: ${{ steps.versions.outputs.go }}
-          cache: false
-
-      - name: Install golangci-lint
-        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
-        with:
-          version: ${{ steps.versions.outputs.lint }}
-          install-only: true
-
-      - name: Download the change
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: agent-work
-          path: ${{ runner.temp }}/run
-
       - name: Verify
         id: verify
-        env:
-          TYPE: ${{ needs.gate.outputs.type }}
-          TARGET: ${{ github.workspace }}/target
-          RESULT: ${{ runner.temp }}/run/result.json
-          DIFF: ${{ runner.temp }}/run/diff.patch
-          DEPS_FAILING: ${{ needs.gate.outputs.deps-failing }}
-          VERDICT: ${{ runner.temp }}/verdict/verdict.json
-        run: |
-          mkdir -p "$(dirname "$VERDICT")"
-          bash .github/factory/verify.sh
-
-      - name: Upload the verdict
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: ./.github/actions/verify
         with:
-          name: verify-1
-          path: ${{ runner.temp }}/verdict/verdict.json
-          if-no-files-found: ignore
+          change: agent-work
+          verdict: verify-1
+          type: ${{ needs.gate.outputs.type }}
+          deps-failing: ${{ needs.gate.outputs.deps-failing }}
 
   review-1:
     needs: [gate, verify-1]
@@ -361,9 +324,6 @@ jobs:
     timeout-minutes: 40
     permissions:
       contents: read
-    env:
-      GOMODCACHE: /tmp/gomodcache
-      GOTOOLCHAIN: local
     outputs:
       pass: ${{ steps.verify.outputs.pass }}
       fixable: ${{ steps.verify.outputs.fixable }}
@@ -381,48 +341,14 @@ jobs:
           path: target
           persist-credentials: false
 
-      - name: Read the Go and lint versions from the base's CI
-        id: versions
-        run: bash .github/factory/versions.sh target/.github/workflows/ci.yml >> "$GITHUB_OUTPUT"
-
-      - name: Setup Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
-        with:
-          go-version: ${{ steps.versions.outputs.go }}
-          cache: false
-
-      - name: Install golangci-lint
-        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
-        with:
-          version: ${{ steps.versions.outputs.lint }}
-          install-only: true
-
-      - name: Download the change
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: agent-fix-1
-          path: ${{ runner.temp }}/run
-
       - name: Verify
         id: verify
-        env:
-          TYPE: ${{ needs.gate.outputs.type }}
-          TARGET: ${{ github.workspace }}/target
-          RESULT: ${{ runner.temp }}/run/result.json
-          DIFF: ${{ runner.temp }}/run/diff.patch
-          DEPS_FAILING: ${{ needs.gate.outputs.deps-failing }}
-          VERDICT: ${{ runner.temp }}/verdict/verdict.json
-        run: |
-          mkdir -p "$(dirname "$VERDICT")"
-          bash .github/factory/verify.sh
-
-      - name: Upload the verdict
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: ./.github/actions/verify
         with:
-          name: verify-2
-          path: ${{ runner.temp }}/verdict/verdict.json
-          if-no-files-found: ignore
+          change: agent-fix-1
+          verdict: verify-2
+          type: ${{ needs.gate.outputs.type }}
+          deps-failing: ${{ needs.gate.outputs.deps-failing }}
 
   # After a review-driven fix round this re-reviews only what fix-1 changed,
   # against review-1's findings. After a verify-driven one review-1 never ran,
@@ -591,9 +517,6 @@ jobs:
     timeout-minutes: 40
     permissions:
       contents: read
-    env:
-      GOMODCACHE: /tmp/gomodcache
-      GOTOOLCHAIN: local
     steps:
       - name: Checkout factory
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -608,56 +531,24 @@ jobs:
           path: target
           persist-credentials: false
 
-      - name: Read the Go and lint versions from the base's CI
-        id: versions
-        run: bash .github/factory/versions.sh target/.github/workflows/ci.yml >> "$GITHUB_OUTPUT"
-
-      - name: Setup Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
-        with:
-          go-version: ${{ steps.versions.outputs.go }}
-          cache: false
-
-      - name: Install golangci-lint
-        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
-        with:
-          version: ${{ steps.versions.outputs.lint }}
-          install-only: true
-
-      - name: Download the change
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: agent-fix-2
-          path: ${{ runner.temp }}/run
-
       - name: Verify
         id: verify
-        env:
-          TYPE: ${{ needs.gate.outputs.type }}
-          TARGET: ${{ github.workspace }}/target
-          RESULT: ${{ runner.temp }}/run/result.json
-          DIFF: ${{ runner.temp }}/run/diff.patch
-          DEPS_FAILING: ${{ needs.gate.outputs.deps-failing }}
-          VERDICT: ${{ runner.temp }}/verdict/verdict.json
-        run: |
-          mkdir -p "$(dirname "$VERDICT")"
-          bash .github/factory/verify.sh
-
-      - name: Upload the verdict
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: ./.github/actions/verify
         with:
-          name: verify-3
-          path: ${{ runner.temp }}/verdict/verdict.json
-          if-no-files-found: ignore
+          change: agent-fix-2
+          verdict: verify-3
+          type: ${{ needs.gate.outputs.type }}
+          deps-failing: ${{ needs.gate.outputs.deps-failing }}
 
   # Ships the diff that passed the last verify: after fix-2, after fix-1 when
   # review-2 found nothing blocking, or the work diff when review-1 didn't.
+  # Something must always have been reviewed: when verify failures used up
+  # both fix rounds before any review ran, the run ends unshipped.
   ship:
     needs: [gate, verify-1, review-1, fix-1, verify-2, review-2, fix-2, verify-3]
     if: >-
       ${{ !cancelled() && needs.gate.outputs.go == 'true' && (
-        needs.verify-3.result == 'success' ||
+        (needs.verify-3.result == 'success' && (needs.review-1.result == 'success' || needs.review-2.result == 'success')) ||
         (needs.verify-2.result == 'success' && needs.review-2.result == 'success' && needs.fix-2.result == 'skipped') ||
         (needs.verify-1.result == 'success' && needs.review-1.result == 'success' && needs.fix-1.result == 'skipped')) }}
     runs-on: ubuntu-26.04

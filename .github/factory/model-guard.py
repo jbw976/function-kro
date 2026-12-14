@@ -73,6 +73,16 @@ class Handler(BaseHTTPRequestHandler):
             return self.refuse(403, "model %r isn't %r" % (model, MODEL))
         if not isinstance(max_tokens, int) or max_tokens > MAX_TOKENS:
             return self.refuse(403, "max_tokens %r is over %d" % (max_tokens, MAX_TOKENS))
+        # A tool with a type is one the API runs itself (web search, web
+        # fetch, code execution), billed on top of the tokens. The CLI's own
+        # tools are plain custom tools.
+        tools = body.get("tools") or []
+        server = sorted({str(t.get("type")) if isinstance(t, dict) else "non-object"
+                         for t in tools if not isinstance(t, dict) or t.get("type") not in (None, "custom")})
+        if server:
+            return self.refuse(403, "server-side tools %s" % ", ".join(server))
+        betas = self.headers.get("anthropic-beta", "")
+        log("betas=%s" % betas)
         # Only requests that would reach the model count; a refused one costs
         # nothing.
         with lock:

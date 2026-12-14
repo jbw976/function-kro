@@ -1,0 +1,77 @@
+name: Verify
+description: >-
+  Checks one agent run's diff on a clean checkout (verify.sh) and uploads the
+  verdict. Expects the factory checkout at the workspace root and the base
+  commit at target/. No agent, no secret.
+
+inputs:
+  change:
+    description: The agent run's artifact to verify (agent-work, agent-fix-1, agent-fix-2)
+    required: true
+  verdict:
+    description: The name to upload the verdict under (verify-1, verify-2, verify-3)
+    required: true
+  type:
+    description: The issue's type label
+    required: true
+  deps-failing:
+    description: type:deps, the Renovate PR's failing checks
+    default: ""
+
+outputs:
+  pass:
+    description: true when every check passed
+    value: ${{ steps.verify.outputs.pass }}
+  fixable:
+    description: true when it failed in a way a fix round can address
+    value: ${{ steps.verify.outputs.fixable }}
+
+runs:
+  using: composite
+  steps:
+    - name: Read the Go and lint versions from the base's CI
+      id: versions
+      shell: bash
+      run: bash .github/factory/versions.sh target/.github/workflows/ci.yml >> "$GITHUB_OUTPUT"
+
+    - name: Setup Go
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+      with:
+        go-version: ${{ steps.versions.outputs.go }}
+        cache: false
+
+    - name: Install golangci-lint
+      uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
+      with:
+        version: ${{ steps.versions.outputs.lint }}
+        install-only: true
+
+    - name: Download the change
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: ${{ inputs.change }}
+        path: ${{ runner.temp }}/run
+
+    - name: Verify
+      id: verify
+      shell: bash
+      env:
+        TYPE: ${{ inputs.type }}
+        TARGET: ${{ github.workspace }}/target
+        RESULT: ${{ runner.temp }}/run/result.json
+        DIFF: ${{ runner.temp }}/run/diff.patch
+        DEPS_FAILING: ${{ inputs.deps-failing }}
+        VERDICT: ${{ runner.temp }}/verdict/verdict.json
+        GOMODCACHE: /tmp/gomodcache
+        GOTOOLCHAIN: local
+      run: |
+        mkdir -p "$(dirname "$VERDICT")"
+        bash .github/factory/verify.sh
+
+    - name: Upload the verdict
+      if: always()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ inputs.verdict }}
+        path: ${{ runner.temp }}/verdict/verdict.json
+        if-no-files-found: ignore

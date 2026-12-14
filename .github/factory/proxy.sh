@@ -40,8 +40,9 @@ fi
 cat > "$RUNNER_TEMP/Caddyfile" <<'EOF'
 {
   admin off
+  auto_https off
 }
-127.0.0.1:8788 {
+http://127.0.0.1:8788 {
   @model {
     method POST
     path /v1/messages

@@ -95,7 +95,7 @@ as_verifier() {
   # shellcheck disable=SC2024 # the redirect is ours on purpose: the log stays runner-owned
   sudo -u verifier env -i -C "$d/src" PATH="$PATH" HOME="$d/home" TMPDIR="$d/tmp" \
     GOCACHE="$d/gocache" GOMODCACHE="$GOMODCACHE" GOENV=off GOFLAGS="-mod=readonly -buildvcs=false" \
-    GOPROXY=off GOTOOLCHAIN=local GOTELEMETRY=off \
+    GOPROXY=off GOTOOLCHAIN=local GOTELEMETRY=off GOWORK=off \
     timeout 20m "$@" > "$logdir/$name.log" 2>&1 || rc=$?
   sudo pkill -KILL -u verifier || true
   return "$rc"
@@ -120,34 +120,50 @@ tdiff() {
     diff --cached --text --no-ext-diff --no-textconv "$@"
 }
 
-# Path rules. --no-renames lists both sides of a rename. A lint config of any
-# extension would override the base's, and a .gitattributes changes how the
-# change reads in a diff, so the diff may touch neither.
-paths=$(tdiff --name-only --no-renames HEAD)
+# Path rules: an allow list per type, read with -z so no path is quoted or
+# split. --raw gives each path's old and new mode and its status, and
+# --no-renames lists both sides of a rename. Every rejection here is final:
+# a fix round would start from the agent's rejected files.
+#   everything: only [A-Za-z0-9._/-] in a path; no symlink, submodule or type
+#     change; nothing under .github/ or .claude/, and no AGENTS.md, CLAUDE.md,
+#     .gitattributes, .gitignore or .golangci.* at any depth
+#   type:test:   *_test.go, testdata/**
+#   type:bugfix: *.go, testdata/**, but no .go file that has a //go:generate
+#     line or a //go:build constraint in the base (those decide what go
+#     generate runs)
+#   type:deps:   go.mod, go.sum, *.go, testdata/**
 echo "changed paths:"
-echo "$paths"
-bad=$(grep -E '^\.github/|(^|/)\.claude/|(^|/)(AGENTS|CLAUDE)\.md$|(^|/)\.golangci\.[^/]*$|(^|/)\.gitattributes$' <<< "$paths" || true)
-[ -z "$bad" ] || not_done "changes paths the agent may not touch: $(tr '\n' ' ' <<< "$bad")"
-# Symlinks and submodules could point a later step somewhere the path rules
-# never looked.
-if tdiff --summary HEAD | grep -Eq 'mode 120000|mode 160000'; then
-  not_done "adds a symlink or submodule"
-fi
+while IFS= read -r -d '' meta && IFS= read -r -d '' path; do
+  read -r old_mode new_mode _ _ status <<< "${meta#:}"
+  echo "${status} ${path}"
+  if [[ ! $path =~ ^[A-Za-z0-9._/-]+$ ]]; then
+    not_done "path with a character outside [A-Za-z0-9._/-]: $(printf '%q' "$path")"
+    continue
+  fi
+  case "$status $old_mode $new_mode" in
+    T* | *" 120000"* | *" 160000"*) not_done "symlink, submodule or type change: ${path}"; continue ;;
+  esac
+  if [[ /$path =~ /(\.github|\.claude)/ || /$path =~ /(AGENTS\.md|CLAUDE\.md|\.gitattributes|\.gitignore|\.golangci\.[^/]*)$ ]]; then
+    not_done "path the agent may not touch: ${path}"
+    continue
+  fi
+  case $TYPE in
+    type:test) [[ $path =~ _test\.go$ || /$path =~ /testdata/ ]] ;;
+    type:bugfix) [[ $path =~ \.go$ || /$path =~ /testdata/ ]] ;;
+    type:deps) [[ $path =~ ^go\.(mod|sum)$ || $path =~ \.go$ || /$path =~ /testdata/ ]] ;;
+    *) false ;;
+  esac || { not_done "${TYPE} may not change ${path}"; continue; }
+  if [ "$TYPE" = type:bugfix ] && [[ $path =~ \.go$ ]] && [ "$old_mode" != 000000 ] \
+    && git -C "$TARGET" show "HEAD:${path}" | grep -qE '^//go:(generate|build)'; then
+    not_done "type:bugfix may not change ${path}: it has a //go:generate line or a //go:build constraint"
+  fi
+done < <(tdiff --raw -z --no-renames HEAD)
 # go generate runs only the base's directives, so the generated-code check
 # compares against the tools the repo already uses.
 if tdiff HEAD | grep -E '^[-+]' | grep -vE '^(\+\+\+|---) ' | grep -q '//go:generate'; then
   not_done "adds, changes or removes a //go:generate line"
 fi
-if [ "$TYPE" = type:test ]; then
-  bad=$(grep -Ev '_test\.go$|(^|/)testdata/' <<< "$paths" || true)
-  [ -z "$bad" ] || not_done "type:test may change only *_test.go and testdata/, but changes: $(tr '\n' ' ' <<< "$bad")"
-fi
-# A go.mod replace would make the base's own go:generate directives build code
-# from the diff. type:deps has to change go.mod, so it keeps that gap.
-if [ "$TYPE" = type:bugfix ]; then
-  bad=$(grep -E '^go\.(mod|sum)$' <<< "$paths" || true)
-  [ -z "$bad" ] || not_done "type:bugfix may not change go.mod or go.sum"
-fi
+[ "${#reasons[@]}" -eq 0 ] || fixable=false
 if [ "$TYPE" = type:deps ]; then
   # Our checks cover the CI jobs a Renovate PR fails on. A failing check we
   # can't rerun here can't be shown fixed, by this run or a fix round.

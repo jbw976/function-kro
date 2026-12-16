@@ -71,7 +71,11 @@ fix_rounds=$(find "$RUNS" -maxdepth 1 -name 'agent-fix-*' -type d | wc -l)
 ledger=$(for d in "$RUNS"/agent-*/; do
   if [ -s "$d/result.json" ]; then
     run=$(basename "$d")
-    jq -c --arg run "${run#agent-}" '{run: $run, finished, num_turns, total_cost_usd, agent_version}' "$d/result.json"
+    # Every field is coerced to its type, and agent_version keeps only plain
+    # characters, so nothing from the VM can close the hidden comment.
+    jq -c --arg run "${run#agent-}" '{run: $run, finished: (.finished == true),
+      num_turns: (.num_turns | numbers // 0), total_cost_usd: (.total_cost_usd | numbers // 0),
+      agent_version: (.agent_version | strings // "" | gsub("[^A-Za-z0-9 ._()-]"; ""))}' "$d/result.json"
   fi
 done | jq -s --arg issue "$ISSUE" --arg type "$TYPE" --arg model "$MODEL" --arg url "$RUN_URL" \
   --argjson fix_rounds "$fix_rounds" \
@@ -104,10 +108,28 @@ if [ "$FINAL" = agent-fix-2 ]; then
 fi
 
 # The agent's summary is untrusted text, so it goes below the lines the
-# factory writes. It's capped, every < is escaped so it can't open an HTML
-# block that hides what follows or forge the ledger, and @mentions get a
-# zero-width space so a PR can't ping anyone.
-summary=$(head -c 20000 "$RUNS/$FINAL/summary.md" 2> /dev/null | sed -e 's/</\&lt;/g' -e 's/@\([A-Za-z0-9_-]\)/@\xe2\x80\x8b\1/g' || true)
+# factory writes. It's capped, and @mentions get a zero-width space so a PR
+# can't ping anyone. Outside fenced code, a < that could start HTML (a tag,
+# comment, declaration or instruction) is escaped, so the summary can't open
+# a block that hides what follows or forge the ledger. Inside fences, and
+# before anything else (like `i < n` or `<-ch`), < stays as written, because
+# GitHub shows an escape there literally.
+# shellcheck disable=SC2016 # a Python program, not shell
+escape_html='
+import re, sys
+fence = ""
+for line in sys.stdin.read().split("\n"):
+    m = re.match(r"(`{3,}|~{3,})", line)
+    if fence:
+        if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence) and not line[m.end():].strip():
+            fence = ""
+    elif m and not (m.group(1)[0] == "`" and "`" in line[m.end():]):
+        fence = m.group(1)
+    else:
+        line = re.sub(r"<(?=[A-Za-z/!?])", "&lt;", line)
+    print(line)
+'
+summary=$(head -c 20000 "$RUNS/$FINAL/summary.md" 2> /dev/null | python3 -c "$escape_html" | sed -e 's/@\([A-Za-z0-9_-]\)/@\xe2\x80\x8b\1/g' || true)
 {
   echo "Issue: https://github.com/${REPO}/issues/${ISSUE}"
   echo "Run: ${RUN_URL}"

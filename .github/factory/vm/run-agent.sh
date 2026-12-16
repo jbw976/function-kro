@@ -12,7 +12,7 @@
 #                               left the output its role needs
 #        <out-dir>/diff.patch   work and fix: every change since the baseline
 #        <out-dir>/summary.md   work and fix: the PR description it wrote
-#        <out-dir>/findings.json review: {"findings": [...]}
+#        <out-dir>/findings.json review: {"findings": [...]}, from its final message
 #
 # The agent writes only to its repo and to $AGENT_OUT. We copy the files its
 # role needs from there, so nothing else it writes (a transcript, say) can
@@ -152,12 +152,16 @@ case $role in
     fi
     ;;
   review)
-    if ! copy_out findings.json; then
-      echo "factory: no findings.json"
-    elif findings_ok "$out/findings.json"; then
+    # The findings are the reviewer's final message, read from the CLI's
+    # output, which root captured. A file in $AGENT_OUT could be rewritten by
+    # the code under review, which the reviewer runs as the agent user.
+    # A ```json fence around it is allowed.
+    # shellcheck disable=SC2016 # backticks in a jq program, not a command
+    cli '.result // "" | sub("^\\s*```(json)?\\s*\\n"; "") | sub("\\n?```\\s*$"; "")' > "$out/findings.json"
+    if findings_ok "$out/findings.json"; then
       output_ok=true
     else
-      echo "factory: findings.json doesn't match the format: each finding needs file, line, a question and a severity of exactly blocking or suggestion"
+      echo "factory: the final message isn't findings JSON in the format: each finding needs file, line, a question and a severity of exactly blocking or suggestion"
       rm "$out/findings.json"
     fi
     ;;

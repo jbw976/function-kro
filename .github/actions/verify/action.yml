@@ -64,6 +64,8 @@ runs:
         VERDICT: ${{ runner.temp }}/verdict/verdict.json
         GOMODCACHE: /tmp/gomodcache
         GOTOOLCHAIN: local
+        # A go.work in the diff must not change what any check builds.
+        GOWORK: "off"
       run: |
         mkdir -p "$(dirname "$VERDICT")"
         bash .github/factory/verify.sh

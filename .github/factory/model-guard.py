@@ -57,7 +57,12 @@ def unique_keys(pairs):
 
 
 def log(msg):
-    print("guard: " + msg, file=sys.stderr, flush=True)
+    """Logs one line for the job log, which is public. msg can hold values from
+    the VM: control characters are escaped so the entry stays on a line that
+    starts with "guard: ", and "::" is broken up so nothing reads as a
+    workflow command."""
+    safe = msg.encode("unicode_escape").decode("ascii").replace("::", ": :")
+    print("guard: " + safe, file=sys.stderr, flush=True)
 
 
 class Handler(BaseHTTPRequestHandler):

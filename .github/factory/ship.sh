@@ -107,40 +107,23 @@ if [ "$FINAL" = agent-fix-2 ]; then
   reviews+=$'\n'"**Not reviewed again:** fix-2 changed the code after the last review, and the pipeline stops at two fix rounds, so no review has read this final version."$'\n'
 fi
 
-# The agent's summary is untrusted text, so it goes below the lines the
-# factory writes. It's capped, and @mentions get a zero-width space so a PR
-# can't ping anyone. Outside fenced code, a < that could start HTML (a tag,
-# comment, declaration or instruction) is escaped, so the summary can't open
-# a block that hides what follows or forge the ledger. Inside fences, and
-# before anything else (like `i < n` or `<-ch`), < stays as written, because
-# GitHub shows an escape there literally.
-# shellcheck disable=SC2016 # a Python program, not shell
-escape_html='
-import re, sys
-fence = ""
-for line in sys.stdin.read().split("\n"):
-    m = re.match(r"(`{3,}|~{3,})", line)
-    if fence:
-        if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence) and not line[m.end():].strip():
-            fence = ""
-    elif m and not (m.group(1)[0] == "`" and "`" in line[m.end():]):
-        fence = m.group(1)
-    else:
-        line = re.sub(r"<(?=[A-Za-z/!?])", "&lt;", line)
-    print(line)
-'
-summary=$(head -c 20000 "$RUNS/$FINAL/summary.md" 2> /dev/null | python3 -c "$escape_html" | sed -e 's/@\([A-Za-z0-9_-]\)/@\xe2\x80\x8b\1/g' || true)
+# The agent's summary is untrusted text, so it goes after everything the
+# factory writes, the ledger included. It's capped, every < is escaped so it
+# can't open an HTML block or comment (in a code span that shows as &lt;,
+# which is the price of not having to parse markdown the way GitHub does),
+# and @mentions get a zero-width space so a PR can't ping anyone.
+summary=$(head -c 20000 "$RUNS/$FINAL/summary.md" 2> /dev/null | sed -e 's/</\&lt;/g' -e 's/@\([A-Za-z0-9_-]\)/@\xe2\x80\x8b\1/g' || true)
 {
   echo "Issue: https://github.com/${REPO}/issues/${ISSUE}"
   echo "Run: ${RUN_URL}"
   echo
   printf '%s' "$reviews"
   echo
-  echo "${summary:-The agent wrote no summary.}"
-  echo
   echo "<!-- agent-ledger"
   echo "$ledger"
   echo "-->"
+  echo
+  echo "${summary:-The agent wrote no summary.}"
 } > "$OUT/pr-body.md"
 echo "::group::PR body"
 cat "$OUT/pr-body.md"

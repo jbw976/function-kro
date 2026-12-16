@@ -5,16 +5,16 @@ proxy, so a stub run exercises everything except the model.
 STUB_ROLE picks the one tool call the "model" makes. Once the conversation
 has a tool result, or for requests without tools, it answers with plain text.
 - work writes a file under testdata/, a change type:test allows.
-- review writes one blocking finding, except in a re-review (the prompt has
-  <previous-findings>), where it finds nothing. So a run goes work, review-1,
-  fix-1, review-2, ship.
-- fix runs a shell command: it removes the file verify-fail's work leaves and
-  rewrites the testdata file.
+- review answers with one blocking finding as its final message, except in a
+  re-review (the prompt has <previous-findings>), where it finds nothing. So
+  a run goes work, review-1, fix-1, review-2, ship.
+- fix runs a shell command: it removes the failing test verify-fail's work
+  leaves and rewrites the testdata file.
 
 STUB_SCENARIO:
 - ok: as above.
-- verify-fail: work also writes bad.txt, which type:test doesn't allow, so
-  verify-1 fails and fix-1 gets the failed checks instead of findings.
+- verify-fail: work also writes a test that fails, so verify-1 fails and
+  fix-1 gets the failed checks instead of findings.
 - retry: the first two requests get a 529, which the CLI retries.
 - fail: every request gets a 500.
 retry and fail show what the CLI exits with and reports after API errors.
@@ -30,7 +30,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 ROLE = os.environ.get("STUB_ROLE", "work")
 SCENARIO = os.environ.get("STUB_SCENARIO", "ok")
 REPO = "/work/job/repo"
-AGENT_OUT = "/work/agent-out"
 requests_seen = 0
 
 FINDINGS = {
@@ -46,20 +45,14 @@ FINDINGS = {
 
 
 def tool_call(raw):
-    if ROLE == "review":
-        findings = {"findings": []} if b"<previous-findings>" in raw else FINDINGS
-        return "Write", {
-            "file_path": AGENT_OUT + "/findings.json",
-            "content": json.dumps(findings, indent=2) + "\n",
-        }
     if ROLE == "fix":
         return "Bash", {
-            "command": "rm -f %s/bad.txt && echo 'rewritten by the stub fix round' > %s/testdata/factory-stub.txt" % (REPO, REPO),
+            "command": "rm -f %s/factory_stub_test.go && echo 'rewritten by the stub fix round' > %s/testdata/factory-stub.txt" % (REPO, REPO),
             "description": "Apply the stub fix",
         }
     if SCENARIO == "verify-fail":
         return "Bash", {
-            "command": "echo bad > %s/bad.txt && mkdir -p %s/testdata && echo 'written by the stub model' > %s/testdata/factory-stub.txt" % (REPO, REPO, REPO),
+            "command": "printf 'package main\\n\\nimport \"testing\"\\n\\nfunc TestFactoryStub(t *testing.T) { t.Fatal(\"stub failure\") }\\n' > %s/factory_stub_test.go && mkdir -p %s/testdata && echo 'written by the stub model' > %s/testdata/factory-stub.txt" % (REPO, REPO, REPO),
             "description": "Write the stub change",
         }
     return "Write", {
@@ -80,7 +73,12 @@ def has_tool_result(body):
 
 def message(body, raw):
     model = body.get("model", "stub")
-    if body.get("tools") and not has_tool_result(body):
+    if ROLE == "review" and body.get("tools"):
+        # The reviewer's findings are its final message.
+        findings = {"findings": []} if b"<previous-findings>" in raw else FINDINGS
+        block = {"type": "text", "text": json.dumps(findings)}
+        stop = "end_turn"
+    elif body.get("tools") and not has_tool_result(body):
         name, args = tool_call(raw)
         block = {"type": "tool_use", "id": "toolu_stub_%d" % requests_seen, "name": name, "input": args}
         stop = "tool_use"

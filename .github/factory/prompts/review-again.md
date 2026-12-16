@@ -10,4 +10,4 @@ Don't raise points about parts of the change the fix round didn't touch; the ear
 
 You can run code: tests, small programs, anything that helps you check a doubt. Don't change the change itself.
 
-Write your findings to `$AGENT_OUT/findings.json` (the environment variable holds the directory), in the format the skill gives. If nothing is left worth raising, write `{"findings": []}`. The run counts as unfinished without that file.
+End with your findings: your final message must be only the JSON object, in the format the skill gives, with nothing before or after it. If nothing is left worth raising, it's `{"findings": []}`. Any other final message counts as an unfinished review.

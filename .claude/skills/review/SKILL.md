@@ -43,7 +43,7 @@ Comments and names (AGENTS.md and the codebase around the change)
 
 ## Findings
 
-Write one JSON object:
+Your final message is one JSON object and nothing else:
 
 ```json
 {

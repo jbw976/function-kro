@@ -22,6 +22,9 @@ fi
 sudo ip tuntap add vm0 mode tap user "$USER"
 sudo ip addr add 192.168.100.1/30 dev vm0
 sudo ip link set vm0 up
+# The firewall below is IPv4 only, so vm0 gets no IPv6 at all.
+sudo sysctl -qw net.ipv6.conf.vm0.disable_ipv6=1
+ip -6 addr show dev vm0
 sudo sysctl -qw net.ipv4.ip_forward=1
 uplink=$(ip route show default | awk '{print $5; exit}')
 sudo iptables -t nat -A POSTROUTING -s 192.168.100.0/30 -o "$uplink" -j MASQUERADE

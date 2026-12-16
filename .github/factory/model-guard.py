@@ -5,10 +5,11 @@ key-holding Caddy proxy on 127.0.0.1:8788 and streams the answer back.
 that doesn't call the endpoint itself. This guard limits what any request can
 ask for: only POST /v1/messages, only the configured model, max_tokens at
 most MAX_TOKENS, at most MAX_REQUESTS requests per job (retries included),
-bodies at most 32 MiB, no server-side tools, and only the anthropic-beta
-values the CLI sends in a normal run. It doesn't limit input size within
-the body cap, so a request's input cost depends on the model's context
-window. Anything else gets an error and a log line. It holds no key.
+bodies at most 32 MiB with a Content-Length, no duplicate keys, no
+server-side tools, and only the anthropic-beta values the CLI sends in a
+normal run. It doesn't limit input size within the body cap, so a request's
+input cost depends on the model's context window. Anything else gets an
+error and a log line. It holds no key.
 
 Env: MODEL, MAX_TOKENS, MAX_REQUESTS. Logs one line per request to stderr:
 never the body.
@@ -46,6 +47,15 @@ lock = threading.Lock()
 count = 0
 
 
+def unique_keys(pairs):
+    """Refuses a JSON object with a key twice: we'd check one copy and the API
+    might use the other."""
+    keys = [k for k, _ in pairs]
+    if len(keys) != len(set(keys)):
+        raise ValueError("duplicate key")
+    return dict(pairs)
+
+
 def log(msg):
     print("guard: " + msg, file=sys.stderr, flush=True)
 
@@ -75,15 +85,15 @@ class Handler(BaseHTTPRequestHandler):
         global count
         if urlsplit(self.path).path != "/v1/messages":
             return self.refuse(403, "only POST /v1/messages")
-        length = int(self.headers.get("content-length") or 0)
-        if length > MAX_BODY:
-            return self.refuse(413, "body over %d bytes" % MAX_BODY)
-        raw = self.rfile.read(length)
+        length = self.headers.get("content-length", "")
+        if not length.isdigit() or int(length) > MAX_BODY:
+            return self.refuse(413, "content-length %r isn't a number up to %d" % (length, MAX_BODY))
+        raw = self.rfile.read(int(length))
         try:
-            body = json.loads(raw)
+            body = json.loads(raw, object_pairs_hook=unique_keys)
             model, max_tokens = body.get("model"), body.get("max_tokens")
-        except (ValueError, AttributeError):
-            return self.refuse(400, "body isn't a JSON object")
+        except (ValueError, AttributeError) as e:
+            return self.refuse(400, "body isn't a JSON object with unique keys: %s" % e)
         if model != MODEL:
             return self.refuse(403, "model %r isn't %r" % (model, MODEL))
         if not isinstance(max_tokens, int) or max_tokens > MAX_TOKENS:

@@ -36,13 +36,15 @@ fi
 
 # Caddy fills {$VAR} from its environment when it reads the file, so the key
 # is never written to disk. Host is rewritten because an HTTPS upstream
-# checks it.
+# checks it. The site address only matches the Host header; bind is what keeps
+# Caddy, which holds the key, listening on loopback alone.
 cat > "$RUNNER_TEMP/Caddyfile" <<'EOF'
 {
   admin off
   auto_https off
 }
 http://127.0.0.1:8788 {
+  bind 127.0.0.1
   @model {
     method POST
     path /v1/messages
@@ -72,6 +74,7 @@ up() { [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$1/v1/model
 for _ in $(seq 30); do
   if up 8788 && up 8787; then
     echo "proxy is up: guard on 8787 (model ${MODEL}, max_tokens ${MAX_TOKENS}, ${MAX_REQUESTS} requests), Caddy on 127.0.0.1:8788, upstream ${upstream}"
+    ss -ltn "sport = :8788"
     exit 0
   fi
   sleep 1

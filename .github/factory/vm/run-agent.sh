@@ -14,11 +14,12 @@
 #        <out-dir>/summary.md   work and fix: the PR description it wrote
 #        <out-dir>/findings.json review: {"findings": [...]}, from its final message
 #
-# The agent writes only to its repo and to $AGENT_OUT. We copy the files its
-# role needs from there, so nothing else it writes (a transcript, say) can
-# leave the VM. The CLI's own output stays in a root-only directory and only
-# counters from it reach result.json, because the repo is public and its logs
-# and artifacts are readable by anyone signed in.
+# Only what the contract names leaves the VM, because the repo is public and
+# its logs and artifacts are readable by anyone signed in: the diff, which we
+# take from the repo; summary.md, copied from $AGENT_OUT; and from the CLI's
+# own output, which stays in a root-only directory, its counters (into
+# result.json) and, for a review, its final message (the findings). Nothing
+# else the agent writes, a transcript say, is copied out.
 #
 # Runs as root under writeShellApplication (errexit, nounset, pipefail).
 
@@ -62,6 +63,9 @@ else
   # The key in the VM is a placeholder: the proxy replaces it. Every model
   # alias points at the one model the proxy accepts, and max_tokens stays
   # under its cap, so no request the CLI makes on its own gets refused.
+  # No settings file is loaded (--setting-sources ""): every one the CLI
+  # would read is writable by `agent`, and the CLI rereads them mid-session,
+  # so code the agent runs could otherwise change its endpoint or add hooks.
   timeout --kill-after=30s "${timeout_minutes}m" \
     runuser -u agent -- env -i -C "$repo" \
     HOME=/work/home PATH="$PATH" TMPDIR=/work/tmp LANG=C.UTF-8 \
@@ -73,7 +77,7 @@ else
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 \
     AGENT_OUT="$agent_out" \
     "$AGENT_CLI" -p --model "$model" --max-turns "$max_turns" --output-format json \
-    --permission-mode bypassPermissions --setting-sources project --no-session-persistence \
+    --permission-mode bypassPermissions --setting-sources "" --no-session-persistence \
     --disallowedTools "WebFetch,WebSearch" \
     < "$job/prompt.md" > "$private/cli.json" 2> "$private/cli.err" || rc=$?
 fi

@@ -6,7 +6,8 @@ Don't make changes nothing there calls for. Read AGENTS.md if you need the codeb
 - Don't change anything under .github/ or .claude/, AGENTS.md, CLAUDE.md or .golangci.yml, and don't add, change or remove a `//go:generate` line.
 - Don't commit. Leave your changes in the working tree; the pipeline takes the diff.
 - type:test may change only `*_test.go` files and files under a `testdata/` directory.
-- type:bugfix needs a test that fails as a test without the fix.
+- type:bugfix needs a test that fails as a test without the fix, and may change only `.go` files, files under a `testdata/` directory, `patches/*.md` and `package/input/*.yaml`; not go.mod or go.sum, and not a file that has a `//go:generate` line or a `//go:build` constraint, except generated `zz_generated.*.go` files.
+- type:deps may change only go.mod, go.sum, `.go` files, files under a `testdata/` directory and `package/input/*.yaml`.
 - `go build ./...`, `go test ./...`, `go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@{{GOLANGCI_VERSION}} run`, and `go mod tidy && go generate ./...` must pass and leave no stray changes.
 
 When you're done, write `$AGENT_OUT/summary.md` (the environment variable holds the directory) as the pull request description for the whole change: a paragraph on what changed and why, and how you checked it. Then add one line per question or failed check saying what you did about it. No headings.

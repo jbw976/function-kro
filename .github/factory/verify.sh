@@ -128,11 +128,17 @@ tdiff() {
 #     change; nothing under .github/ or .claude/, and no AGENTS.md, CLAUDE.md,
 #     .gitattributes, .gitignore or .golangci.* at any depth
 #   type:test:   *_test.go, testdata/**
-#   type:bugfix: *.go, testdata/**, but no .go file that has a //go:generate
-#     line or a //go:build constraint in the base (those decide what go
-#     generate runs)
-#   type:deps:   go.mod, go.sum, *.go, testdata/**
+#   type:bugfix: *.go, testdata/**, patches/*.md, package/input/*.yaml, but no
+#     .go file that has a //go:generate line, or (unless it's a generated
+#     zz_generated.*.go) a //go:build constraint, in the base: those decide
+#     what go generate runs. The generated check proves the generated files
+#     match a regeneration.
+#   type:deps:   go.mod, go.sum, *.go, testdata/**, package/input/*.yaml
+# The rules read the change and base files from saved files with grep -a, and
+# a read that fails counts as a match, so neither a large diff, a NUL byte nor
+# an error lets a rule pass.
 echo "changed paths:"
+tdiff --raw -z --no-renames HEAD > "$logdir/paths.z" || not_done "reading the changed paths failed"
 while IFS= read -r -d '' meta && IFS= read -r -d '' path; do
   read -r old_mode new_mode _ _ status <<< "${meta#:}"
   echo "${status} ${path}"
@@ -149,20 +155,26 @@ while IFS= read -r -d '' meta && IFS= read -r -d '' path; do
   fi
   case $TYPE in
     type:test) [[ $path =~ _test\.go$ || /$path =~ /testdata/ ]] ;;
-    type:bugfix) [[ $path =~ \.go$ || /$path =~ /testdata/ ]] ;;
-    type:deps) [[ $path =~ ^go\.(mod|sum)$ || $path =~ \.go$ || /$path =~ /testdata/ ]] ;;
+    type:bugfix) [[ $path =~ \.go$ || /$path =~ /testdata/ || $path =~ ^patches/[^/]+\.md$ || $path =~ ^package/input/[^/]+\.yaml$ ]] ;;
+    type:deps) [[ $path =~ ^go\.(mod|sum)$ || $path =~ \.go$ || /$path =~ /testdata/ || $path =~ ^package/input/[^/]+\.yaml$ ]] ;;
     *) false ;;
   esac || { not_done "${TYPE} may not change ${path}"; continue; }
-  if [ "$TYPE" = type:bugfix ] && [[ $path =~ \.go$ ]] && [ "$old_mode" != 000000 ] \
-    && git -C "$TARGET" show "HEAD:${path}" | grep -qE '^//go:(generate|build)'; then
-    not_done "type:bugfix may not change ${path}: it has a //go:generate line or a //go:build constraint"
+  if [ "$TYPE" = type:bugfix ] && [[ $path =~ \.go$ ]] && [ "$old_mode" != 000000 ]; then
+    rule='^//go:(generate|build)'
+    [[ $path =~ (^|/)zz_generated\.[^/]*\.go$ ]] && rule='^//go:generate'
+    rc=0
+    git -C "$TARGET" show "HEAD:${path}" > "$logdir/base-file" || rc=2
+    [ "$rc" != 0 ] || { grep -aqE "$rule" "$logdir/base-file"; rc=$?; }
+    [ "$rc" = 1 ] || not_done "type:bugfix may not change ${path}: it has a //go:generate line or a //go:build constraint"
   fi
-done < <(tdiff --raw -z --no-renames HEAD)
+done < "$logdir/paths.z"
 # go generate runs only the base's directives, so the generated-code check
-# compares against the tools the repo already uses.
-if tdiff HEAD | grep -E '^[-+]' | grep -vE '^(\+\+\+|---) ' | grep -q '//go:generate'; then
-  not_done "adds, changes or removes a //go:generate line"
-fi
+# compares against the tools the repo already uses. Diff headers can't match:
+# paths can't hold a colon.
+rc=0
+tdiff HEAD > "$logdir/change.diff" || rc=2
+[ "$rc" != 0 ] || { grep -aqE '^[-+].*//go:generate' "$logdir/change.diff"; rc=$?; }
+[ "$rc" = 1 ] || not_done "adds, changes or removes a //go:generate line (or the change couldn't be read)"
 [ "${#reasons[@]}" -eq 0 ] || fixable=false
 if [ "$TYPE" = type:deps ]; then
   # Our checks cover the CI jobs a Renovate PR fails on. A failing check we

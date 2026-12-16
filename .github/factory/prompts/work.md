@@ -9,9 +9,10 @@ Rules for every task:
 - Keep the change as small as the task allows.
 
 Rules for the task type at the top of this prompt:
-- type:test: change only `*_test.go` files and files under a `testdata/` directory. Anything else fails the run.
-- type:bugfix: add or change a test that fails without your fix and passes with it, then fix the bug. The pipeline runs your new or changed tests against the code before your change and expects them to fail as tests; a test that doesn't compile there doesn't count.
-- type:deps: the checkout is a Renovate PR's branch. Make its failing CI checks pass.
+- type:test: change only `*_test.go` files and files under a `testdata/` directory.
+- type:bugfix: add or change a test that fails without your fix and passes with it, then fix the bug. The pipeline runs your new or changed tests against the code before your change and expects them to fail as tests; a test that doesn't compile there doesn't count. Change only `.go` files, files under a `testdata/` directory, `patches/*.md` and `package/input/*.yaml`; not go.mod or go.sum, and not a file that has a `//go:generate` line or a `//go:build` constraint, except generated `zz_generated.*.go` files.
+- type:deps: the checkout is a Renovate PR's branch. Make its failing CI checks pass. Change only go.mod, go.sum, `.go` files, files under a `testdata/` directory and `package/input/*.yaml`.
+- A file outside what your type allows, a symlink, or a path with a character other than letters, digits, `.`, `_`, `/` and `-` fails the run with no fix round.
 
 Before you finish, all of these must pass, because the pipeline runs them again on a clean machine:
 - `go build ./...`

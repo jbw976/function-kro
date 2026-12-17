@@ -1,0 +1,43 @@
+name: Copilot Setup Steps
+
+# Copilot cloud agent runs this job before it starts, from the default branch
+# only. It installs the Go and golangci-lint versions CI judges a PR with, so
+# Copilot can run the same lint, tidy and generate checks before it finishes.
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/copilot-setup-steps.yml
+
+permissions: {}
+
+jobs:
+  # Copilot only picks up a job with exactly this name.
+  copilot-setup-steps:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Read the Go and lint versions from CI
+        id: versions
+        run: bash .github/factory/versions.sh .github/workflows/ci.yml >> "$GITHUB_OUTPUT"
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: ${{ steps.versions.outputs.go }}
+
+      - name: Install golangci-lint
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
+        with:
+          version: ${{ steps.versions.outputs.lint }}
+          install-only: true
+
+      - name: Download modules
+        run: go mod download

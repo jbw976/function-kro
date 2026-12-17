@@ -60,6 +60,10 @@ else
   # billed server-side tool, and WebFetch's domain check goes straight to
   # api.anthropic.com instead of through the proxy. The VM holds no key, so
   # that call could only leak a hostname, but there's no reason to allow it.
+  # ScheduleWakeup, CronCreate and background tasks are off because each keeps
+  # the CLI waiting and calling the model again after the agent is done; a
+  # foreground command past its timeout is killed instead. Skill is off
+  # because no repo skill loads here, so it could only reach the CLI's own.
   # The key in the VM is a placeholder: the proxy replaces it. Every model
   # alias points at the one model the proxy accepts, and max_tokens stays
   # under its cap, so no request the CLI makes on its own gets refused.
@@ -75,10 +79,11 @@ else
     ANTHROPIC_DEFAULT_OPUS_MODEL="$model" ANTHROPIC_SMALL_FAST_MODEL="$model" CLAUDE_CODE_SUBAGENT_MODEL="$model" \
     CLAUDE_CODE_MAX_OUTPUT_TOKENS="$max_tokens" \
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 \
+    CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1 \
     AGENT_OUT="$agent_out" \
     "$AGENT_CLI" -p --model "$model" --max-turns "$max_turns" --output-format json \
     --permission-mode bypassPermissions --setting-sources "" --no-session-persistence \
-    --disallowedTools "WebFetch,WebSearch" \
+    --disallowedTools "WebFetch,WebSearch,ScheduleWakeup,CronCreate,Skill" \
     < "$job/prompt.md" > "$private/cli.json" 2> "$private/cli.err" || rc=$?
 fi
 

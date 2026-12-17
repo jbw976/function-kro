@@ -6,16 +6,18 @@ name: Copilot checks
 #
 #   find -> verify -> review -> report
 #
-# It starts when a Copilot session finishes, so it checks each session's
-# final push once. This workflow, the scripts and the reviewer's instructions
+# It starts from CI's workflow_run "requested" event, which fires on every
+# push to a PR even while CI itself waits for "Approve and run workflows",
+# and it needs no click. find then waits for Copilot's session to finish and
+# checks only the commit the session left. This workflow, the scripts and the reviewer's instructions
 # (.claude/, AGENTS.md) always come from the default branch, never from the
 # PR. verify runs PR code with no secret and a read-only token. review runs
 # it only inside the Firecracker VM, with the model key held outside it.
 # report holds the only write token and runs no PR code.
 on:
   workflow_run:
-    workflows: [Running Copilot cloud agent]
-    types: [completed]
+    workflows: [CI]
+    types: [requested]
   workflow_dispatch:
     inputs:
       pr:
@@ -37,12 +39,13 @@ env:
 jobs:
   find:
     if: >-
-      github.event_name == 'workflow_dispatch' || (github.event.workflow_run.event == 'dynamic'
-      && startsWith(github.event.workflow_run.path, 'dynamic/copilot-swe-agent/')
-      && github.event.workflow_run.conclusion == 'success')
+      github.event_name == 'workflow_dispatch' || (github.event.workflow_run.event == 'pull_request'
+      && github.event.workflow_run.head_repository.full_name == github.repository
+      && startsWith(github.event.workflow_run.head_branch, 'copilot/'))
     runs-on: ubuntu-26.04
-    timeout-minutes: 5
+    timeout-minutes: 15
     permissions:
+      actions: read
       contents: read
       issues: read
       pull-requests: read
@@ -67,6 +70,7 @@ jobs:
           REPO: ${{ github.repository }}
           PR: ${{ inputs.pr }}
           BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           OUT: ${{ runner.temp }}/find
         run: bash .github/factory/copilot-pr.sh
 
@@ -197,11 +201,21 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Download the verdict and findings
+      # Either can be missing when its job stopped early; the report says so.
+      - name: Download the verdict
+        continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: "{verdict,review}"
-          path: ${{ runner.temp }}/results
+          name: verdict
+          path: ${{ runner.temp }}/results/verdict
+
+      - name: Download the findings
+        if: needs.review.result != 'skipped'
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: review
+          path: ${{ runner.temp }}/results/review
 
       - name: Report
         env:

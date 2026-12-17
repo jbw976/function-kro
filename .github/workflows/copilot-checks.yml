@@ -8,12 +8,13 @@ name: Copilot checks
 #
 # It starts from CI's workflow_run "requested" event, which fires on every
 # push to a PR even while CI itself waits for "Approve and run workflows",
-# and it needs no click. find then waits for Copilot's session to finish and
-# checks only the commit the session left. This workflow, the scripts and the reviewer's instructions
-# (.claude/, AGENTS.md) always come from the default branch, never from the
-# PR. verify runs PR code with no secret and a read-only token. review runs
-# it only inside the Firecracker VM, with the model key held outside it.
-# report holds the only write token and runs no PR code.
+# and it needs no click. find then waits for Copilot's session to finish, and
+# only the run for the commit the session left goes on. This workflow, the
+# scripts and the reviewer's instructions (.claude/, AGENTS.md) always come
+# from the default branch, never from the PR. verify runs PR code with no
+# secret and a read-only token. review runs it only inside the Firecracker
+# VM, with the model key held outside it. report holds the only write token
+# and runs no PR code.
 on:
   workflow_run:
     workflows: [CI]
@@ -26,10 +27,6 @@ on:
         type: number
 
 permissions: {}
-
-concurrency:
-  group: copilot-checks-${{ github.event.workflow_run.head_branch || inputs.pr }}
-  cancel-in-progress: false
 
 env:
   MODEL: ${{ vars.MODEL_NAME || 'claude-sonnet-5-5' }}

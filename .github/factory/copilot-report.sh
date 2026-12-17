@@ -54,7 +54,8 @@ jq -n --arg sha "$HEAD_SHA" --arg c "$conclusion" --slurpfile l ledger.json --ar
   $l[0] as $l |
   {name: "Copilot checks", head_sha: $sha, status: "completed", conclusion: $c, details_url: $l.run,
    output: {
-     title: "verify \(if $l.verify.pass then "passed" else "failed" end), \($l.blocking) blocking finding(s)",
+     title: ("verify \(if $l.verify.pass then "passed" else "failed" end), " + (if $l.review == null then "no review"
+       elif $l.review.finished then "\($l.blocking) blocking finding(s)" else "the review didn'"'"'t finish" end)),
      summary: ([
        "**verify:** " + ([$l.verify.checks | to_entries[] | "\(.key) \(.value)"] | join(", ")),
        ($l.verify.reasons[] | "- not done: \(.)"),

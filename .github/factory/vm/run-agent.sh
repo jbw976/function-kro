@@ -171,6 +171,12 @@ case $role in
       output_ok=true
     else
       echo "factory: the final message isn't findings JSON in the format: each finding needs file, line, a question and a severity of exactly blocking or suggestion"
+      # Its shape only, never its text: the size, a jq parse error, or the
+      # fields and their types, with any character outside [a-z_] masked.
+      echo "factory: final message is $(wc -c < "$out/findings.json") bytes, shape:" \
+        "$(jq -c '{type: type, findings: (.findings? | if type == "array" then [.[] | if type == "object"
+          then (to_entries | map({(.key | gsub("[^a-z_]"; "?")): (.value | type)}) | add) else type end] else type end)}' \
+          "$out/findings.json" 2>&1 | head -c 600)"
       rm "$out/findings.json"
     fi
     ;;

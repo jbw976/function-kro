@@ -17,7 +17,9 @@ gh api "repos/${REPO}/actions/runs?branch=${HEAD_REF}&per_page=50" \
 : > usage.txt
 for id in $(jq -r '.[].id' sessions.json); do
   gh api "repos/${REPO}/actions/runs/${id}/logs" > "run-${id}.zip"
-  unzip -p "run-${id}.zip" | grep -oE 'assistant\.usage: model=[^ ]+ input=[0-9]+ output=[0-9]+' >> usage.txt || true
+  # The zip has each job's whole log at the top and the same lines again per
+  # step in subdirectories, so only the top level counts.
+  unzip -p "run-${id}.zip" -x '*/*' | grep -oE 'assistant\.usage: model=[^ ]+ input=[0-9]+ output=[0-9]+' >> usage.txt || true
 done
 jq -R 'capture("model=(?<m>[^ ]+) input=(?<i>[0-9]+) output=(?<o>[0-9]+)") | {m, i: (.i | tonumber), o: (.o | tonumber)}' usage.txt \
   | jq -s --slurpfile s sessions.json '{

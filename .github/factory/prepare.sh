@@ -79,6 +79,12 @@ fi
       ;;
     fix) sed "s/{{GOLANGCI_VERSION}}/${lint_version}/g" "$prompts/fix.md" ;;
   esac
+  # run-agent loads no settings or skills, so the reviewer gets the repo's
+  # rules and its skill in the prompt, both from factory.
+  if [ "$role" = review ]; then
+    section agents-md "$FACTORY/AGENTS.md"
+    section review-skill "$FACTORY/.claude/skills/review/SKILL.md"
+  fi
   section issue "$TASK"
   if [ "$role" = review ] && [ -n "${PREV_FINDINGS:-}" ]; then
     section previous-findings "$PREV_FINDINGS"

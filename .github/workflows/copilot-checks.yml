@@ -1,0 +1,225 @@
+name: Copilot checks
+
+# Runs the factory's verify and reviewer on a PR Copilot cloud agent opened,
+# and posts the verdict, the findings and a ledger as a check run on the PR's
+# head commit:
+#
+#   find -> verify -> review -> report
+#
+# It starts when a Copilot session finishes, so it checks each session's
+# final push once. This workflow, the scripts and the reviewer's instructions
+# (.claude/, AGENTS.md) always come from the default branch, never from the
+# PR. verify runs PR code with no secret and a read-only token. review runs
+# it only inside the Firecracker VM, with the model key held outside it.
+# report holds the only write token and runs no PR code.
+on:
+  workflow_run:
+    workflows: [Running Copilot cloud agent]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: PR number of a Copilot PR
+        required: true
+        type: number
+
+permissions: {}
+
+concurrency:
+  group: copilot-checks-${{ github.event.workflow_run.head_branch || inputs.pr }}
+  cancel-in-progress: false
+
+env:
+  MODEL: ${{ vars.MODEL_NAME || 'claude-sonnet-5-5' }}
+  MODEL_BASE_URL: ${{ vars.MODEL_BASE_URL || 'https://api.anthropic.com' }}
+  MODEL_API_FORMAT: ${{ vars.MODEL_API_FORMAT || 'anthropic' }}
+
+jobs:
+  find:
+    if: >-
+      github.event_name == 'workflow_dispatch' || (github.event.workflow_run.event == 'dynamic'
+      && startsWith(github.event.workflow_run.path, 'dynamic/copilot-swe-agent/')
+      && github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    outputs:
+      go: ${{ steps.find.outputs.go }}
+      pr: ${{ steps.find.outputs.pr }}
+      issue: ${{ steps.find.outputs.issue }}
+      type: ${{ steps.find.outputs.type }}
+      head-sha: ${{ steps.find.outputs.head-sha }}
+      head-ref: ${{ steps.find.outputs.head-ref }}
+      base-sha: ${{ steps.find.outputs.base-sha }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Find the PR and its issue
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ inputs.pr }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+          OUT: ${{ runner.temp }}/find
+        run: bash .github/factory/copilot-pr.sh
+
+      - name: Upload the task
+        if: steps.find.outputs.go == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: task
+          path: ${{ runner.temp }}/find/task.md
+          if-no-files-found: error
+
+  verify:
+    needs: find
+    if: needs.find.outputs.go == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    outputs:
+      pass: ${{ steps.verify.outputs.pass }}
+    steps:
+      - name: Checkout factory
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Checkout the PR
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.find.outputs.head-sha }}
+          path: target
+          fetch-depth: 0
+          persist-credentials: false
+
+      # verify takes a diff and the commit it applies to, as it does for the
+      # factory's own agent.
+      - name: Take the PR's diff
+        env:
+          BASE: ${{ needs.find.outputs.base-sha }}
+          HEAD: ${{ needs.find.outputs.head-sha }}
+          CHANGE: ${{ runner.temp }}/change
+        run: |
+          mkdir -p "$CHANGE"
+          git -C target diff --binary "$BASE" "$HEAD" > "$CHANGE/diff.patch"
+          git -C target checkout --quiet --detach "$BASE"
+          echo '{"finished": true}' > "$CHANGE/result.json"
+
+      - name: Upload the change
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: copilot-change
+          path: ${{ runner.temp }}/change/
+          if-no-files-found: error
+
+      - name: Verify
+        id: verify
+        uses: ./.github/actions/verify
+        with:
+          change: copilot-change
+          verdict: verdict
+          type: ${{ needs.find.outputs.type }}
+
+  review:
+    needs: [find, verify]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout factory
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Checkout the base commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.find.outputs.base-sha }}
+          path: target
+          persist-credentials: false
+
+      - name: Download the task
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: task
+          path: ${{ runner.temp }}/task
+
+      - name: Download the change
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: copilot-change
+          path: ${{ runner.temp }}/change
+
+      - name: Run the reviewer
+        uses: ./.github/actions/agent-vm
+        with:
+          role: review
+          type: ${{ needs.find.outputs.type }}
+          task: ${{ runner.temp }}/task/task.md
+          diff: ${{ runner.temp }}/change/diff.patch
+          max-turns: 30
+          timeout-minutes: 20
+          model: ${{ env.MODEL }}
+          model-base-url: ${{ env.MODEL_BASE_URL }}
+          model-api-format: ${{ env.MODEL_API_FORMAT }}
+          model-api-key: ${{ secrets.MODEL_API_KEY }}
+
+      - name: Upload the findings
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: review
+          path: ${{ runner.temp }}/out/
+          if-no-files-found: ignore
+
+  report:
+    needs: [find, verify, review]
+    if: ${{ !cancelled() && needs.find.outputs.go == 'true' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      checks: write
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Download the verdict and findings
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: "{verdict,review}"
+          path: ${{ runner.temp }}/results
+
+      - name: Report
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ needs.find.outputs.pr }}
+          ISSUE: ${{ needs.find.outputs.issue }}
+          HEAD_SHA: ${{ needs.find.outputs.head-sha }}
+          HEAD_REF: ${{ needs.find.outputs.head-ref }}
+          VERDICT: ${{ runner.temp }}/results/verdict/verdict.json
+          REVIEW: ${{ runner.temp }}/results/review
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          OUT: ${{ runner.temp }}/report
+        run: bash .github/factory/copilot-report.sh
+
+      - name: Upload the ledger
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ledger
+          path: ${{ runner.temp }}/report/ledger.json
+          if-no-files-found: ignore

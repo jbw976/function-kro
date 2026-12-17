@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# copilot-pr.sh: finds the Copilot PR to check and the issue it fixes, and
+# writes that issue as task.md for the reviewer.
+#
+# Env: GH_TOKEN, REPO, PR (a number, or empty to look it up from BRANCH, a
+# Copilot session's head branch), OUT, GITHUB_OUTPUT.
+set -euo pipefail
+
+mkdir -p "$OUT"
+out() { echo "$1=$2" >> "$GITHUB_OUTPUT"; }
+stop() {
+  echo "::notice::Not checking: $*"
+  out go false
+  exit 0
+}
+
+if [ -z "${PR:-}" ]; then
+  PR=$(gh api "repos/${REPO}/pulls?state=open&head=${REPO%%/*}:${BRANCH}" --jq '.[0].number // empty')
+  [ -n "$PR" ] || stop "no open PR for ${BRANCH}"
+fi
+gh api "repos/${REPO}/pulls/${PR}" > "$OUT/pr.json"
+jq -e --arg r "$REPO" '.state == "open" and .head.repo.full_name == $r and (.head.ref | startswith("copilot/"))' \
+  "$OUT/pr.json" > /dev/null || stop "PR ${PR} isn't an open copilot/ PR in ${REPO}"
+head=$(jq -r .head.sha "$OUT/pr.json")
+# The diff is Copilot's alone: from where its branch left the base.
+base=$(gh api "repos/${REPO}/compare/$(jq -r .base.sha "$OUT/pr.json")...${head}" --jq .merge_base_commit.sha)
+
+# The issue the PR closes decides the task type, so the same allow list as
+# the factory's applies.
+# shellcheck disable=SC2016 # GraphQL variables, not shell
+gh api graphql -F n="$PR" -f o="${REPO%%/*}" -f r="${REPO##*/}" -f query='
+  query($o: String!, $r: String!, $n: Int!) {
+    repository(owner: $o, name: $r) { pullRequest(number: $n) {
+      closingIssuesReferences(first: 2) { nodes { number title body labels(first: 20) { nodes { name } } } }
+    } }
+  }' --jq '.data.repository.pullRequest.closingIssuesReferences.nodes' > "$OUT/issues.json"
+[ "$(jq length "$OUT/issues.json")" = 1 ] || stop "PR ${PR} must close exactly one issue"
+issue=$(jq -r '.[0].number' "$OUT/issues.json")
+type=$(jq -r '[.[0].labels.nodes[].name | select(startswith("type:"))] | join(",")' "$OUT/issues.json")
+case $type in
+  type:test | type:bugfix | type:deps) ;;
+  *) stop "issue ${issue} needs exactly one of type:test, type:bugfix, type:deps (has '${type}')" ;;
+esac
+
+# HTML comments are cut, as the factory's gate does, so the reviewer reads
+# what a maintainer sees.
+jq -r '.[0] | "# \(.title)\n\n\(.body // "" | gsub("<!--[\\s\\S]*?-->"; "") | gsub("<!--[\\s\\S]*$"; ""))"' \
+  "$OUT/issues.json" > "$OUT/task.md"
+
+echo "PR ${PR} (issue ${issue}, ${type}): ${base}..${head}"
+out go true
+out pr "$PR"
+out issue "$issue"
+out type "$type"
+out head-sha "$head"
+out head-ref "$(jq -r .head.ref "$OUT/pr.json")"
+out base-sha "$base"

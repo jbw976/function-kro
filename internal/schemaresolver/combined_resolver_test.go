@@ -20,7 +20,7 @@ func (f resolverFunc) ResolveSchema(gvk schema.GroupVersionKind) (*spec.Schema, 
 func TestCombinedResolverResolveSchema(t *testing.T) {
 	configMap := schema.GroupVersionKind{Version: "v1", Kind: "ConfigMap"}
 	unknown := schema.GroupVersionKind{Group: "example.org", Version: "v1", Kind: "Unknown"}
-	primarySchema := &spec.Schema{SchemaProps: spec.SchemaProps{Description: "primary"}}
+	primarySchema := &spec.Schema{Description: "primary"}
 	primaryErr := errors.New("primary resolver failed")
 	core := newCoreResolver()
 

@@ -2,8 +2,9 @@
 # copilot-pr.sh: finds the Copilot PR to check and the issue it fixes, and
 # writes that issue as task.md for the reviewer.
 #
-# Env: GH_TOKEN, REPO, PR (a number, or empty to look it up from BRANCH, a
-# Copilot session's head branch), OUT, GITHUB_OUTPUT.
+# Env: GH_TOKEN, REPO, PR (a number, or empty to look it up from BRANCH, the
+# branch CI ran for), HEAD_SHA (the commit CI ran for, empty for a manual
+# run), OUT, GITHUB_OUTPUT.
 set -euo pipefail
 
 mkdir -p "$OUT"
@@ -21,7 +22,21 @@ fi
 gh api "repos/${REPO}/pulls/${PR}" > "$OUT/pr.json"
 jq -e --arg r "$REPO" '.state == "open" and .head.repo.full_name == $r and (.head.ref | startswith("copilot/"))' \
   "$OUT/pr.json" > /dev/null || stop "PR ${PR} isn't an open copilot/ PR in ${REPO}"
+ref=$(jq -r .head.ref "$OUT/pr.json")
+
+# Copilot pushes before its session ends, and more than once. So we wait for
+# every session on the branch to end, then check only the commit it left;
+# the runs for its earlier pushes stop here.
+for _ in $(seq 40); do
+  active=$(gh api "repos/${REPO}/actions/runs?branch=${ref}&per_page=50" \
+    --jq '[.workflow_runs[] | select((.path | startswith("dynamic/copilot-swe-agent/")) and .status != "completed")] | length')
+  [ "$active" = 0 ] && break
+  sleep 15
+done
+[ "$active" = 0 ] || stop "a Copilot session on ${ref} was still running after 10 minutes"
+gh api "repos/${REPO}/pulls/${PR}" > "$OUT/pr.json"
 head=$(jq -r .head.sha "$OUT/pr.json")
+[ -z "${HEAD_SHA:-}" ] || [ "$head" = "$HEAD_SHA" ] || stop "PR ${PR} moved on from ${HEAD_SHA} to ${head}"
 # The diff is Copilot's alone: from where its branch left the base.
 base=$(gh api "repos/${REPO}/compare/$(jq -r .base.sha "$OUT/pr.json")...${head}" --jq .merge_base_commit.sha)
 
@@ -53,5 +68,5 @@ out pr "$PR"
 out issue "$issue"
 out type "$type"
 out head-sha "$head"
-out head-ref "$(jq -r .head.ref "$OUT/pr.json")"
+out head-ref "$ref"
 out base-sha "$base"

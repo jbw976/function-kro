@@ -4,6 +4,7 @@ Before you finish, run each of these and fix whatever they report, because CI an
 
 - `go build ./...`
 - `go test ./...`
+- `go vet ./...`
 - `golangci-lint run`
 - `go mod tidy && go generate ./... && git status --porcelain` must show only the files you meant to change
 

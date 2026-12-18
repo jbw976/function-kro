@@ -1,15 +1,15 @@
 name: Verify
 description: >-
-  Checks one agent run's diff on a clean checkout (verify.sh) and uploads the
+  Checks a Copilot PR's diff on a clean checkout (verify.sh) and uploads the
   verdict. Expects the factory checkout at the workspace root and the base
   commit at target/. No agent, no secret.
 
 inputs:
   change:
-    description: The agent run's artifact to verify (agent-work, agent-fix-1, agent-fix-2)
+    description: The artifact holding diff.patch and result.json
     required: true
   verdict:
-    description: The name to upload the verdict under (verify-1, verify-2, verify-3)
+    description: The name to upload the verdict under
     required: true
   type:
     description: The issue's type label
@@ -19,9 +19,6 @@ outputs:
   pass:
     description: true when every check passed
     value: ${{ steps.verify.outputs.pass }}
-  fixable:
-    description: true when it failed in a way a fix round can address
-    value: ${{ steps.verify.outputs.fixable }}
 
 runs:
   using: composite

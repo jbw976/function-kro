@@ -103,8 +103,8 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      # verify takes a diff and the commit it applies to, as it does for the
-      # factory's own agent.
+      # verify takes a diff and the commit it applies to, and a result.json
+      # saying the run finished, which a Copilot PR always has.
       - name: Take the PR's diff
         env:
           BASE: ${{ needs.find.outputs.base-sha }}

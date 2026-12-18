@@ -17,31 +17,6 @@ set -euo pipefail
 mkdir -p "$OUT"
 cd "$OUT"
 
-# The Copilot sessions that worked on this branch, from their Actions runs.
-# The per-call token counts are only in the run logs.
-gh api "repos/${REPO}/actions/runs?branch=${HEAD_REF}&per_page=50" \
-  --jq '[.workflow_runs[] | select((.path | startswith("dynamic/copilot-swe-agent/")) and .status == "completed")]' > sessions.json
-: > usage.txt
-for id in $(jq -r '.[].id' sessions.json); do
-  gh api "repos/${REPO}/actions/runs/${id}/logs" > "run-${id}.zip"
-  # The zip has each job's whole log at the top and the same lines again per
-  # step in subdirectories, so only the top level counts.
-  unzip -p "run-${id}.zip" -x '*/*' | grep -oE 'assistant\.usage: model=[^ ]+ input=[0-9]+ output=[0-9]+' >> usage.txt || true
-done
-jq -R 'capture("model=(?<m>[^ ]+) input=(?<i>[0-9]+) output=(?<o>[0-9]+)") | {m, i: (.i | tonumber), o: (.o | tonumber)}' usage.txt \
-  | jq -s --slurpfile s sessions.json '{
-      sessions: ($s[0] | length),
-      minutes: ([$s[0][] | ((.updated_at | fromdate) - (.run_started_at | fromdate))] | add // 0 | . / 60 | . * 10 | round / 10),
-      model_calls: (group_by(.m) | map({(.[0].m): length}) | add // {}),
-      input_tokens: (map(.i) | add // 0),
-      output_tokens: (map(.o) | add // 0)}' > copilot.json
-
-# Credits are only in the agent tasks API, which takes a user token.
-credits=$(gh api "agents/repos/${REPO}/tasks" 2>&1 \
-  | jq -c --arg b "$HEAD_REF" '[.tasks[].sessions[] | select(.head_ref == $b) | .usage.amount] | add' 2>/dev/null) \
-  || credits='"not readable with the workflow token"'
-jq --argjson c "${credits:-null}" '.credits_amount = $c' copilot.json > copilot.tmp && mv copilot.tmp copilot.json
-
 verdict='{"pass": false, "reasons": ["verify didn'"'"'t finish"], "checks": {}}'
 [ -f "${VERDICT:-}" ] && verdict=$(jq -c 'del(.output)' "$VERDICT")
 review='null'
@@ -50,21 +25,59 @@ if [ -f "${REVIEW:-}/result.json" ]; then
   review=$(jq -c '{finished, model, num_turns, total_cost_usd, duration_ms}' "$REVIEW/result.json")
   [ -f "$REVIEW/findings.json" ] && findings=$(jq -c .findings "$REVIEW/findings.json")
 fi
-
 jq -n --arg pr "$PR" --arg issue "$ISSUE" --arg sha "$HEAD_SHA" --arg run "$RUN_URL" \
-  --slurpfile copilot copilot.json --argjson verify "$verdict" --argjson review "$review" --argjson findings "$findings" '
-  {pr: ($pr | tonumber), issue: ($issue | tonumber), head_sha: $sha, run: $run, copilot: $copilot[0],
+  --argjson verify "$verdict" --argjson review "$review" --argjson findings "$findings" '
+  {pr: ($pr | tonumber), issue: ($issue | tonumber), head_sha: $sha, run: $run,
    verify: {pass: $verify.pass, checks: $verify.checks, reasons: $verify.reasons},
-   review: $review, blocking: ([$findings[] | select(.severity == "blocking")] | length)}' > ledger.json
+   review: $review, blocking: ([$findings[] | select(.severity == "blocking")] | length)}' > result.json
 
-# Passes only when verify passed and a finished review found nothing blocking.
-conclusion=$(jq -r 'if .verify.pass and (.review.finished // false) and .blocking == 0 then "success" else "failure" end' ledger.json)
-jq -n --arg sha "$HEAD_SHA" --arg c "$conclusion" --slurpfile l ledger.json --argjson f "$findings" '
+# The status goes first and needs nothing but our own results, so a GitHub
+# API hiccup while reading Copilot's logs below can't leave the PR without
+# it. Passes only when verify passed and a finished review found nothing
+# blocking.
+conclusion=$(jq -r 'if .verify.pass and (.review.finished // false) and .blocking == 0 then "success" else "failure" end' result.json)
+title=$(jq -r '"verify \(if .verify.pass then "passed" else "failed" end), " + (if .review == null then "no review"
+  elif .review.finished then "\(.blocking) blocking finding(s)" else "the review didn'"'"'t finish" end)' result.json)
+jq -n --arg c "$conclusion" --arg url "$RUN_URL" --arg d "$title" \
+  '{state: $c, context: "Copilot checks", target_url: $url, description: $d[0:140]}' > status.json
+gh api -X POST "repos/${REPO}/statuses/${HEAD_SHA}" --input status.json --jq '"status: \(.context) \(.state)"'
+
+# copilot_usage: the Copilot sessions that worked on this branch, from their
+# Actions runs. The per-call token counts are only in the run logs.
+copilot_usage() {
+  local id
+  gh api "repos/${REPO}/actions/runs?branch=${HEAD_REF}&per_page=50" \
+    --jq '[.workflow_runs[] | select((.path | startswith("dynamic/copilot-swe-agent/")) and .status == "completed")]' \
+    > sessions.json || return 1
+  : > usage.txt
+  for id in $(jq -r '.[].id' sessions.json); do
+    gh api "repos/${REPO}/actions/runs/${id}/logs" > "run-${id}.zip" || return 1
+    # The zip has each job's whole log at the top and the same lines again
+    # per step in subdirectories, so only the top level counts.
+    unzip -p "run-${id}.zip" -x '*/*' | grep -oE 'assistant\.usage: model=[^ ]+ input=[0-9]+ output=[0-9]+' >> usage.txt || true
+  done
+  jq -R 'capture("model=(?<m>[^ ]+) input=(?<i>[0-9]+) output=(?<o>[0-9]+)") | {m, i: (.i | tonumber), o: (.o | tonumber)}' usage.txt \
+    | jq -s --slurpfile s sessions.json '{
+        sessions: ($s[0] | length),
+        minutes: ([$s[0][] | ((.updated_at | fromdate) - (.run_started_at | fromdate))] | add // 0 | . / 60 | . * 10 | round / 10),
+        model_calls: (group_by(.m) | map({(.[0].m): length}) | add // {}),
+        input_tokens: (map(.i) | add // 0),
+        output_tokens: (map(.o) | add // 0)}' > copilot.json || return 1
+}
+copilot_usage || echo '{"error": "reading the Copilot sessions or their logs failed"}' > copilot.json
+
+# Credits are only in the agent tasks API, which takes a user token.
+credits=$(gh api "agents/repos/${REPO}/tasks" 2>&1 \
+  | jq -c --arg b "$HEAD_REF" '[.tasks[].sessions[] | select(.head_ref == $b) | .usage.amount] | add' 2>/dev/null) \
+  || credits='"not readable with the workflow token"'
+jq --argjson c "${credits:-null}" '.credits_amount = $c' copilot.json > copilot.tmp && mv copilot.tmp copilot.json
+jq --slurpfile copilot copilot.json '.copilot = $copilot[0]' result.json > ledger.json
+
+jq -n --arg sha "$HEAD_SHA" --arg c "$conclusion" --arg title "$title" --slurpfile l ledger.json --argjson f "$findings" '
   $l[0] as $l |
   {name: "Copilot ledger", head_sha: $sha, status: "completed", conclusion: $c, details_url: $l.run,
    output: {
-     title: ("verify \(if $l.verify.pass then "passed" else "failed" end), " + (if $l.review == null then "no review"
-       elif $l.review.finished then "\($l.blocking) blocking finding(s)" else "the review didn'"'"'t finish" end)),
+     title: $title,
      summary: ([
        "**verify:** " + ([$l.verify.checks | to_entries[] | "\(.key) \(.value)"] | join(", ")),
        ($l.verify.reasons[] | "- not done: \(.)"),
@@ -73,9 +86,6 @@ jq -n --arg sha "$HEAD_SHA" --arg c "$conclusion" --slurpfile l ledger.json --ar
        ($f[] | "- \(.severity) `\(.file):\(.line)`: \(.question)")
      ] | join("\n")),
      text: ("Ledger:\n\n```json\n" + ($l | tostring) + "\n```")}}' > check-run.json
-jq --arg c "$conclusion" --arg url "$RUN_URL" '{state: $c, context: "Copilot checks", target_url: $url,
-  description: .output.title[0:140]}' check-run.json > status.json
-gh api -X POST "repos/${REPO}/statuses/${HEAD_SHA}" --input status.json --jq '"status: \(.context) \(.state)"'
 gh api -X POST "repos/${REPO}/check-runs" --input check-run.json --jq '"check run: \(.html_url)"'
 
 # The ledger has model names from Copilot's log, so it prints with workflow

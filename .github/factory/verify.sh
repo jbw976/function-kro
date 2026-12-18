@@ -25,7 +25,6 @@ set -uo pipefail
 reasons=()
 declare -A checks
 declare -A tails
-fixable=true
 logdir=$(mktemp -d)
 
 out() { echo "$1=$2" >> "$GITHUB_OUTPUT"; }
@@ -36,7 +35,6 @@ release() { echo "::${stop_token}::"; }
 finish() {
   local pass=true k c='{}' t='{}'
   [ "${#reasons[@]}" -eq 0 ] || pass=false
-  [ "$pass" = false ] || fixable=false
   {
     echo "### verify: $([ "$pass" = true ] && echo passed || echo failed)"
     echo
@@ -45,21 +43,20 @@ finish() {
   } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
   for k in "${!checks[@]}"; do c=$(jq -c --arg k "$k" --arg v "${checks[$k]}" '. + {($k): $v}' <<< "$c"); done
   for k in "${!tails[@]}"; do t=$(jq -c --arg k "$k" --arg v "${tails[$k]}" '. + {($k): $v}' <<< "$t"); done
-  # output holds the end of each failed check's log, for the next fix round.
-  jq -n --argjson pass "$pass" --argjson fixable "$fixable" --arg type "$TYPE" \
+  # output holds the end of each failed check's log, for whoever opens the
+  # verdict artifact. It's PR-controlled text, so nothing prints it.
+  jq -n --argjson pass "$pass" --arg type "$TYPE" \
     --argjson checks "$c" --argjson output "$t" \
-    --args '{pass: $pass, fixable: $fixable, type: $type, checks: $checks, reasons: $ARGS.positional, output: $output}' \
+    --args '{pass: $pass, type: $type, checks: $checks, reasons: $ARGS.positional, output: $output}' \
     "${reasons[@]}" > "$VERDICT"
   jq 'del(.output)' "$VERDICT"
   out pass "$pass"
-  out fixable "$fixable"
   [ "$pass" = true ]
   exit $?
 }
 not_done() { echo "::error::$*"; reasons+=("$*"); }
-# Nothing for a fix round to work from: the agent stopped early, left no diff,
-# or left one that doesn't apply.
-stop_unfixable() { fixable=false; not_done "$*"; finish; }
+# Nothing to check: no finished result, no diff, or one that doesn't apply.
+stop_now() { not_done "$*"; finish; }
 
 # record <name> <rc> <log> records one check and keeps the end of its log when
 # it failed.
@@ -110,9 +107,9 @@ as_verifier() {
 
 # A missing or unfinished result is never done, whatever else is there.
 if ! jq -e '.finished == true' "$RESULT" > /dev/null 2>&1; then
-  stop_unfixable "the agent didn't finish ($(jq -r '"exit \(.exit_code), subtype \(.subtype), is_error \(.is_error)"' "$RESULT" 2> /dev/null || echo "no result.json"))"
+  stop_now "the agent didn't finish ($(jq -r '"exit \(.exit_code), subtype \(.subtype), is_error \(.is_error)"' "$RESULT" 2> /dev/null || echo "no result.json"))"
 fi
-[ -s "$DIFF" ] || stop_unfixable "empty diff"
+[ -s "$DIFF" ] || stop_now "empty diff"
 # The base's lint config, found before the diff is applied. The diff can't add
 # another (path rules below), and lint is pointed at this one explicitly.
 lint_config=$(git -C "$TARGET" ls-files ':(glob).golangci.*' | head -n1)
@@ -121,7 +118,7 @@ hold
 git -C "$TARGET" apply --index "$DIFF"
 rc=$?
 release
-[ "$rc" = 0 ] || stop_unfixable "the diff doesn't apply to the base commit"
+[ "$rc" = 0 ] || stop_now "the diff doesn't apply to the base commit"
 
 # tdiff reads the staged change as plain text whatever attributes say, so no
 # .gitattributes can render a Go file as binary or run a diff driver.
@@ -133,8 +130,8 @@ tdiff() {
 
 # Path rules: an allow list per type, read with -z so no path is quoted or
 # split. --raw gives each path's old and new mode and its status, and
-# --no-renames lists both sides of a rename. Every rejection here is final:
-# a fix round would start from the agent's rejected files.
+# --no-renames lists both sides of a rename. Any rejection here ends verify
+# before anything builds.
 #   everything: only [A-Za-z0-9._/-] in a path; no symlink, submodule or type
 #     change; nothing under .github/ or .claude/, and no AGENTS.md, CLAUDE.md,
 #     .gitattributes, .gitignore or .golangci.* at any depth
@@ -155,7 +152,9 @@ tdiff() {
 # gomod_outside_require <diff>: reads go.mod's diff, taken with the whole
 # file as context, and prints each added (+N) or removed (-N) line that isn't
 # part of a require directive, judged against the file it belongs to. Blank
-# lines may change anywhere: go mod tidy adds one before a new block.
+# lines may change anywhere: go mod tidy adds one before a new block. An added
+# line with anything but tab and printable ASCII counts too: Go's lexer skips
+# a carriage return as space, so "\r)" would end a block for Go but not here.
 gomod_outside_require() {
   awk '
     function part(st, l) { return st || l ~ /^[ \t]*require([ \t(]|$)/ }
@@ -170,7 +169,11 @@ gomod_outside_require() {
       blank = l ~ /^[ \t\r]*$/
       if (c == " ") { o = after(o, l); n = after(n, l); on++; nn++ }
       else if (c == "-") { on++; if (!part(o, l) && !blank) bad = bad " -" on; o = after(o, l) }
-      else if (c == "+") { nn++; if (!part(n, l) && !blank) bad = bad " +" nn; n = after(n, l) }
+      else if (c == "+") {
+        nn++
+        if ((!part(n, l) && !blank) || l ~ /[^\t -~]/) bad = bad " +" nn
+        n = after(n, l)
+      }
     }
     END { sub(/^ /, "", bad); print bad }
   ' "$1"
@@ -206,7 +209,7 @@ while IFS= read -r -d '' meta && IFS= read -r -d '' path; do
     if [ "$rc" != 0 ]; then
       not_done "reading the go.mod change failed"
     elif [ -n "$outside" ]; then
-      not_done "${TYPE} may only change require lines in go.mod, and these changed lines are outside a require directive (-old +new line numbers): ${outside}"
+      not_done "${TYPE} may only change require lines in go.mod, and these changed lines are outside a require directive or hold a character other than tab and printable ASCII (-old +new line numbers): ${outside}"
     fi
   fi
   if [ "$TYPE" != type:test ] && [[ $path =~ \.go$ ]] && [ "$old_mode" != 000000 ]; then
@@ -225,7 +228,6 @@ rc=0
 tdiff HEAD -- '*.go' > "$logdir/change.diff" || rc=2
 [ "$rc" != 0 ] || { grep -aqE '^[-+].*//go:generate' "$logdir/change.diff"; rc=$?; }
 [ "$rc" = 1 ] || not_done "adds, changes or removes a //go:generate line (or the change couldn't be read)"
-[ "${#reasons[@]}" -eq 0 ] || fixable=false
 [ "${#reasons[@]}" -eq 0 ] || finish
 
 # The verifier user, and proof it has no sudo and can't write what we record
@@ -304,6 +306,14 @@ if [ "$TYPE" = type:bugfix ]; then
     git -C "$TARGET" worktree add --quiet --detach "$base" HEAD
     git -C "$TARGET" diff --cached --binary HEAD -- '*_test.go' '*testdata/*' > "$logdir/tests.patch"
     git -C "$base" apply "$logdir/tests.patch"
+    # The base's go.mod can name other versions than the change's, and the
+    # verifier can't download, so the base's modules go into the cache too.
+    # The base's go.mod is trusted, and listing packages runs no code.
+    hold
+    rc=0
+    (cd "$base" && go mod download && go list -e -deps -test "${pkgs[@]}" > /dev/null) || rc=$?
+    release
+    [ "$rc" = 0 ] || not_done "downloading the base commit's modules failed"
     as_verifier bugfix-base "$base" go test -json -count=1 -run "^(${tests})\$" "${pkgs[@]}" || true
     hold
     text_of "$logdir/bugfix-base.log" | tee "$logdir/bugfix-base.txt"

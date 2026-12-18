@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # copilot-pr.sh: finds the Copilot PR to check and the issue it fixes, and
-# writes that issue as task.md for the reviewer.
+# writes that issue as task.md for the reviewer. It stops with a notice, and
+# so with no "Copilot checks" status at all, unless someone with write access
+# picked the issue's type.
 #
 # Env: GH_TOKEN, REPO, PR (a number, or empty to look it up from BRANCH, the
 # branch CI ran for), HEAD_SHA (the commit CI ran for, empty for a manual
@@ -9,8 +11,10 @@ set -euo pipefail
 
 mkdir -p "$OUT"
 out() { echo "$1=$2" >> "$GITHUB_OUTPUT"; }
+# A reason can hold a branch, label or login name, so anything in it that
+# could start a workflow command (a colon, #, [) is replaced.
 stop() {
-  echo "::notice::Not checking: $*"
+  echo "::notice::Not checking: $(printf '%s' "$*" | tr -c "A-Za-z0-9 ._/,()'-" '?')"
   out go false
   exit 0
 }
@@ -56,13 +60,24 @@ case $type in
   type:test | type:bugfix | type:deps) ;;
   *) stop "issue ${issue} needs exactly one of type:test, type:bugfix, type:deps (has '${type}')" ;;
 esac
+# The type picks verify's allow list, so it counts only when the label was
+# last applied by someone who could push the change themselves.
+setter=$(gh api --paginate "repos/${REPO}/issues/${issue}/timeline?per_page=100" \
+  --jq ".[] | select(.event == \"labeled\" and .label.name == \"${type}\") | .actor.login" | tail -n1)
+[ -n "$setter" ] || stop "no labeled event for ${type} on issue ${issue}"
+# Bots and non-collaborators get a 404 here. maintain reads as write.
+perm=$(gh api "repos/${REPO}/collaborators/${setter}/permission" --jq .permission 2> /dev/null) || perm=none
+case $perm in
+  admin | write) ;;
+  *) stop "${type} on issue ${issue} was last applied by ${setter}, who has ${perm} access, not write" ;;
+esac
 
 # HTML comments are cut, as the factory's gate does, so the reviewer reads
 # what a maintainer sees.
 jq -r '.[0] | "# \(.title)\n\n\(.body // "" | gsub("<!--[\\s\\S]*?-->"; "") | gsub("<!--[\\s\\S]*$"; ""))"' \
   "$OUT/issues.json" > "$OUT/task.md"
 
-echo "PR ${PR} (issue ${issue}, ${type}): ${base}..${head}"
+echo "PR ${PR} (issue ${issue}, ${type} applied by ${setter}): ${base}..${head}"
 out go true
 out pr "$PR"
 out issue "$issue"

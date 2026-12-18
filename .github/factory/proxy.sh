@@ -2,16 +2,13 @@
 # proxy.sh: starts the model proxy on the runner, outside the VM.
 #
 # Env: MODEL_API_FORMAT, MODEL_BASE_URL, MODEL_API_KEY, MODEL, MAX_TOKENS,
-# MAX_REQUESTS, STUB_SCENARIO and STUB_ROLE (stub runs only), FACTORY
-# (factory checkout), RUNNER_TEMP.
+# MAX_REQUESTS, FACTORY (factory checkout), RUNNER_TEMP.
 #
 # Two pieces. The VM reaches only model-guard.py, at 192.168.100.1:8787,
 # which checks each request (path, model, max_tokens, a per-job count) and
 # holds no key. It hands requests to Caddy on 127.0.0.1:8788, which adds the
 # key and forwards POST /v1/messages only. Token counting is optional for
-# Claude Code, which estimates instead. With STUB_SCENARIO set the upstream
-# is stub-model.py on the runner and no key is involved, so plumbing runs
-# cost nothing.
+# Claude Code, which estimates instead.
 set -euo pipefail
 
 # Caddy pinned by digest, the image the sandbox bakeoff ran.
@@ -22,16 +19,10 @@ if [ "$MODEL_API_FORMAT" != anthropic ]; then
   exit 1
 fi
 
-if [ -n "${STUB_SCENARIO:-}" ]; then
-  nohup python3 "$FACTORY/.github/factory/stub-model.py" > "$RUNNER_TEMP/stub-model.log" 2>&1 &
-  upstream=http://127.0.0.1:9000
-  MODEL_API_KEY=stub
-else
-  upstream=$MODEL_BASE_URL
-  if [ -z "${MODEL_API_KEY:-}" ]; then
-    echo "::error::MODEL_API_KEY is empty."
-    exit 1
-  fi
+upstream=$MODEL_BASE_URL
+if [ -z "${MODEL_API_KEY:-}" ]; then
+  echo "::error::MODEL_API_KEY is empty."
+  exit 1
 fi
 
 # Caddy fills {$VAR} from its environment when it reads the file, so the key

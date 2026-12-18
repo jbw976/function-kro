@@ -14,9 +14,6 @@ inputs:
   type:
     description: The issue's type label
     required: true
-  deps-failing:
-    description: type:deps, the Renovate PR's failing checks
-    default: ""
 
 outputs:
   pass:
@@ -60,7 +57,6 @@ runs:
         TARGET: ${{ github.workspace }}/target
         RESULT: ${{ runner.temp }}/run/result.json
         DIFF: ${{ runner.temp }}/run/diff.patch
-        DEPS_FAILING: ${{ inputs.deps-failing }}
         VERDICT: ${{ runner.temp }}/verdict/verdict.json
         GOMODCACHE: /tmp/gomodcache
         GOTOOLCHAIN: local

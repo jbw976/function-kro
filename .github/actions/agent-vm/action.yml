@@ -1,21 +1,21 @@
 name: Agent VM
 description: >-
-  Runs one agent job (work, review or fix) in the Firecracker VM, with the
-  model key held by a proxy on the runner. Expects the factory checkout at the
+  Runs the reviewer in the Firecracker VM, with the model key held by a
+  proxy on the runner. Expects the factory checkout at the
   workspace root and the base commit at target/.
 
 inputs:
   role:
-    description: work, review or fix
+    description: review (the only role left)
     required: true
   type:
     description: The issue's type label
     required: true
   task:
-    description: Path to task.md from the gate
+    description: Path to task.md from find
     required: true
   diff:
-    description: review and fix, the change so far
+    description: The change to review
     default: ""
   prev-diff:
     description: review after a fix round, the change before that round
@@ -25,12 +25,6 @@ inputs:
     default: ""
   fix-notes:
     description: review after a fix round, that round's summary.md
-    default: ""
-  findings:
-    description: fix after a review, the review's findings.json
-    default: ""
-  checks:
-    description: fix after a failed verify, its verdict.json
     default: ""
   max-turns:
     description: The agent's turn cap. The proxy allows three model requests per turn.
@@ -51,11 +45,7 @@ inputs:
   model-api-format:
     required: true
   model-api-key:
-    description: Empty for stub runs
-    default: ""
-  stub:
-    description: Empty for a real model, or a stub-model.py scenario (ok, verify-fail, retry, fail)
-    default: ""
+    required: true
 
 outputs:
   finished:
@@ -88,8 +78,6 @@ runs:
         PREV_DIFF: ${{ inputs.prev-diff }}
         PREV_FINDINGS: ${{ inputs.prev-findings }}
         FIX_NOTES: ${{ inputs.fix-notes }}
-        FINDINGS: ${{ inputs.findings }}
-        CHECKS: ${{ inputs.checks }}
         ROLE: ${{ inputs.role }}
       run: bash .github/factory/prepare.sh "$ROLE"
 
@@ -106,8 +94,6 @@ runs:
         MODEL_API_KEY: ${{ inputs.model-api-key }}
         MAX_TURNS: ${{ inputs.max-turns }}
         MAX_TOKENS: ${{ inputs.max-tokens }}
-        STUB_SCENARIO: ${{ inputs.stub }}
-        STUB_ROLE: ${{ inputs.role }}
       run: |
         # Three requests per turn leaves room for the CLI's own retries and
         # side calls.
@@ -129,16 +115,10 @@ runs:
       shell: bash
       env:
         OUT: ${{ runner.temp }}/out
-        STUB_SCENARIO: ${{ inputs.stub }}
       run: |
         echo "::group::model guard log"
         cat "${RUNNER_TEMP}/model-guard.log" || true
         echo "::endgroup::"
-        if [ -n "$STUB_SCENARIO" ]; then
-          echo "::group::stub model requests"
-          cat "${RUNNER_TEMP}/stub-model.log" || true
-          echo "::endgroup::"
-        fi
         finished=$(jq -r '.finished == true' "${OUT}/result.json")
         echo "finished=${finished}" >> "$GITHUB_OUTPUT"
         # take-out.sh kept findings.json only if it's valid, and run-agent

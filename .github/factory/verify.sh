@@ -2,8 +2,7 @@
 # verify.sh: checks an agent's diff on a clean checkout. No agent, no secret.
 #
 # Env: TYPE, TARGET (checkout of the base commit), RESULT (the agent run's
-# result.json), DIFF, DEPS_FAILING (type:deps: comma list of the Renovate PR's
-# failing checks), VERDICT (path to write verdict.json), GOMODCACHE (shared,
+# result.json), DIFF, VERDICT (path to write verdict.json), GOMODCACHE (shared,
 # written only by this script), GITHUB_OUTPUT, GITHUB_STEP_SUMMARY.
 #
 # The agent's code must not be able to change any verdict but its own. So:
@@ -18,6 +17,9 @@
 #   Its processes are killed before the next check starts.
 # - This script, as the runner user, records each verdict from exit codes and
 #   from files only it can write.
+# - Text the agent controls (paths, file content, build and test output) is
+#   printed only between hold and release, so the runner parses no workflow
+#   command from it. Our own reasons hold only characters that can't form one.
 set -uo pipefail
 
 reasons=()
@@ -27,6 +29,9 @@ fixable=true
 logdir=$(mktemp -d)
 
 out() { echo "$1=$2" >> "$GITHUB_OUTPUT"; }
+stop_token=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
+hold() { echo "::stop-commands::${stop_token}"; }
+release() { echo "::${stop_token}::"; }
 
 finish() {
   local pass=true k c='{}' t='{}'
@@ -75,7 +80,9 @@ runner_check() {
   shift
   echo "::group::${name}"
   (cd "$TARGET" && "$@") > "$logdir/$name.log" 2>&1 || rc=$?
+  hold
   cat "$logdir/$name.log"
+  release
   echo "::endgroup::"
   record "$name" "$rc" "$logdir/$name.log"
 }
@@ -110,7 +117,11 @@ fi
 # another (path rules below), and lint is pointed at this one explicitly.
 lint_config=$(git -C "$TARGET" ls-files ':(glob).golangci.*' | head -n1)
 git -C "$TARGET" update-index -q --refresh || true
-git -C "$TARGET" apply --index "$DIFF" || stop_unfixable "the diff doesn't apply to the base commit"
+hold
+git -C "$TARGET" apply --index "$DIFF"
+rc=$?
+release
+[ "$rc" = 0 ] || stop_unfixable "the diff doesn't apply to the base commit"
 
 # tdiff reads the staged change as plain text whatever attributes say, so no
 # .gitattributes can render a Go file as binary or run a diff driver.
@@ -128,24 +139,51 @@ tdiff() {
 #     change; nothing under .github/ or .claude/, and no AGENTS.md, CLAUDE.md,
 #     .gitattributes, .gitignore or .golangci.* at any depth
 #   type:test:   *_test.go, testdata/**
-#   type:bugfix: *.go, testdata/**, patches/*.md, package/input/*.yaml, but no
+#   type:bugfix and type:deps: *.go, testdata/**, patches/v*_PATCHES.md,
+#     patches/UPSTREAM_DIFFERENCES.md, package/input/*.yaml, go.sum, and
+#     go.mod with only lines of a require directive added or removed. No
 #     .go file that has a //go:generate line, or (unless it's a generated
 #     zz_generated.*.go) a //go:build constraint, in the base: those decide
 #     what go generate runs. The generated check proves the generated files
-#     match a regeneration.
-#   type:deps:   go.mod, go.sum, *.go, testdata/**, package/input/*.yaml
+#     match a regeneration. A replace could make the checks run code from the
+#     diff, and an ignore drops directories from ./..., so neither (nor any
+#     other directive) may change. The other patches docs hold rules the
+#     reviewer reads.
 # The rules read the change and base files from saved files with grep -a, and
 # a read that fails counts as a match, so neither a large diff, a NUL byte nor
 # an error lets a rule pass.
+# gomod_outside_require <diff>: reads go.mod's diff, taken with the whole
+# file as context, and prints each added (+N) or removed (-N) line that isn't
+# part of a require directive, judged against the file it belongs to. Blank
+# lines may change anywhere: go mod tidy adds one before a new block.
+gomod_outside_require() {
+  awk '
+    function part(st, l) { return st || l ~ /^[ \t]*require([ \t(]|$)/ }
+    function after(st, l) {
+      if (st) return l !~ /^[ \t]*\)/
+      return l ~ /^[ \t]*require[ \t]*\([ \t\r]*(\/\/.*)?$/
+    }
+    /^@@/ { body = 1; next }
+    !body { next }
+    {
+      c = substr($0, 1, 1); l = substr($0, 2)
+      blank = l ~ /^[ \t\r]*$/
+      if (c == " ") { o = after(o, l); n = after(n, l); on++; nn++ }
+      else if (c == "-") { on++; if (!part(o, l) && !blank) bad = bad " -" on; o = after(o, l) }
+      else if (c == "+") { nn++; if (!part(n, l) && !blank) bad = bad " +" nn; n = after(n, l) }
+    }
+    END { sub(/^ /, "", bad); print bad }
+  ' "$1"
+}
 echo "changed paths:"
 tdiff --raw -z --no-renames HEAD > "$logdir/paths.z" || not_done "reading the changed paths failed"
 while IFS= read -r -d '' meta && IFS= read -r -d '' path; do
   read -r old_mode new_mode _ _ status <<< "${meta#:}"
-  echo "${status} ${path}"
   if [[ ! $path =~ ^[A-Za-z0-9._/-]+$ ]]; then
-    not_done "path with a character outside [A-Za-z0-9._/-]: $(printf '%q' "$path")"
+    not_done "path with a character outside [A-Za-z0-9._/-]: $(printf '%s' "$path" | tr -c 'A-Za-z0-9._/-' '?')"
     continue
   fi
+  echo "${status} ${path}"
   case "$status $old_mode $new_mode" in
     T* | *" 120000"* | *" 160000"*) not_done "symlink, submodule or type change: ${path}"; continue ;;
   esac
@@ -155,38 +193,39 @@ while IFS= read -r -d '' meta && IFS= read -r -d '' path; do
   fi
   case $TYPE in
     type:test) [[ $path =~ _test\.go$ || /$path =~ /testdata/ ]] ;;
-    type:bugfix) [[ $path =~ \.go$ || /$path =~ /testdata/ || $path =~ ^patches/[^/]+\.md$ || $path =~ ^package/input/[^/]+\.yaml$ ]] ;;
-    type:deps) [[ $path =~ ^go\.(mod|sum)$ || $path =~ \.go$ || /$path =~ /testdata/ || $path =~ ^package/input/[^/]+\.yaml$ ]] ;;
+    type:bugfix | type:deps)
+      [[ $path =~ \.go$ || /$path =~ /testdata/ || $path =~ ^patches/(v[A-Za-z0-9._-]*_PATCHES|UPSTREAM_DIFFERENCES)\.md$ ||
+        $path =~ ^package/input/[^/]+\.yaml$ || $path =~ ^go\.(mod|sum)$ ]]
+      ;;
     *) false ;;
   esac || { not_done "${TYPE} may not change ${path}"; continue; }
-  if [ "$TYPE" = type:bugfix ] && [[ $path =~ \.go$ ]] && [ "$old_mode" != 000000 ]; then
+  if [ "$path" = go.mod ]; then
+    rc=0
+    tdiff -U999999 HEAD -- go.mod > "$logdir/gomod.diff" || rc=2
+    [ "$rc" != 0 ] || outside=$(gomod_outside_require "$logdir/gomod.diff") || rc=2
+    if [ "$rc" != 0 ]; then
+      not_done "reading the go.mod change failed"
+    elif [ -n "$outside" ]; then
+      not_done "${TYPE} may only change require lines in go.mod, and these changed lines are outside a require directive (-old +new line numbers): ${outside}"
+    fi
+  fi
+  if [ "$TYPE" != type:test ] && [[ $path =~ \.go$ ]] && [ "$old_mode" != 000000 ]; then
     rule='^//go:(generate|build)'
     [[ $path =~ (^|/)zz_generated\.[^/]*\.go$ ]] && rule='^//go:generate'
     rc=0
     git -C "$TARGET" show "HEAD:${path}" > "$logdir/base-file" || rc=2
     [ "$rc" != 0 ] || { grep -aqE "$rule" "$logdir/base-file"; rc=$?; }
-    [ "$rc" = 1 ] || not_done "type:bugfix may not change ${path}: it has a //go:generate line or a //go:build constraint"
+    [ "$rc" = 1 ] || not_done "${TYPE} may not change ${path}: it has a //go:generate line or a //go:build constraint"
   fi
 done < "$logdir/paths.z"
 # go generate runs only the base's directives, so the generated-code check
-# compares against the tools the repo already uses. Diff headers can't match:
-# paths can't hold a colon.
+# compares against the tools the repo already uses. Only .go files hold
+# directives. Diff headers can't match: paths can't hold a colon.
 rc=0
-tdiff HEAD > "$logdir/change.diff" || rc=2
+tdiff HEAD -- '*.go' > "$logdir/change.diff" || rc=2
 [ "$rc" != 0 ] || { grep -aqE '^[-+].*//go:generate' "$logdir/change.diff"; rc=$?; }
 [ "$rc" = 1 ] || not_done "adds, changes or removes a //go:generate line (or the change couldn't be read)"
 [ "${#reasons[@]}" -eq 0 ] || fixable=false
-if [ "$TYPE" = type:deps ]; then
-  # Our checks cover the CI jobs a Renovate PR fails on. A failing check we
-  # can't rerun here can't be shown fixed, by this run or a fix round.
-  IFS=, read -ra failing <<< "$DEPS_FAILING"
-  for c in "${failing[@]}"; do
-    case $c in
-      lint | check-diff | unit-test) ;;
-      *) fixable=false; not_done "the Renovate PR's failing check ${c} isn't one verify can rerun" ;;
-    esac
-  done
-fi
 [ "${#reasons[@]}" -eq 0 ] || finish
 
 # The verifier user, and proof it has no sudo and can't write what we record
@@ -214,7 +253,11 @@ runner_check tidy sh -c 'go mod tidy && git diff --exit-code go.mod go.sum'
 # the generate tag pulls in the tools' main packages, which go list reports as
 # errors once their modules are downloaded.
 echo "::group::download modules"
-(cd "$TARGET" && go mod download && go list -e -deps -test -tags generate ./... > /dev/null) || not_done "downloading modules failed"
+hold
+rc=0
+(cd "$TARGET" && go mod download && go list -e -deps -test -tags generate ./... > /dev/null) || rc=$?
+release
+[ "$rc" = 0 ] || not_done "downloading modules failed"
 echo "::endgroup::"
 [ "${#reasons[@]}" -eq 0 ] || finish
 
@@ -226,13 +269,14 @@ echo "::endgroup::"
 echo "::group::generated"
 rc=0
 as_verifier generated "$TARGET" go generate ./... || rc=$?
-cat "$logdir/generated.log"
 if [ "$rc" = 0 ]; then
   # shellcheck disable=SC2024 # as above, the output file stays runner-owned
   sudo timeout 300 diff -rq --no-dereference -x .git "$TARGET" /tmp/verify-generated/src > "$logdir/generated.diff" 2>&1 || rc=$?
   cat "$logdir/generated.diff" >> "$logdir/generated.log"
-  cat "$logdir/generated.diff"
 fi
+hold
+cat "$logdir/generated.log"
+release
 echo "::endgroup::"
 record generated "$rc" "$logdir/generated.log"
 
@@ -261,7 +305,9 @@ if [ "$TYPE" = type:bugfix ]; then
     git -C "$TARGET" diff --cached --binary HEAD -- '*_test.go' '*testdata/*' > "$logdir/tests.patch"
     git -C "$base" apply "$logdir/tests.patch"
     as_verifier bugfix-base "$base" go test -json -count=1 -run "^(${tests})\$" "${pkgs[@]}" || true
+    hold
     text_of "$logdir/bugfix-base.log" | tee "$logdir/bugfix-base.txt"
+    release
     if jq -eR --arg re "^(${tests})(/|\$)" 'fromjson? | select(.Action == "fail" and (.Test // "" | test($re)))' \
       "$logdir/bugfix-base.log" > /dev/null; then
       checks[bugfix-fails-on-base]=pass
@@ -277,7 +323,9 @@ fi
 echo "::group::test"
 rc=0
 as_verifier test "$TARGET" go test -json -count=1 ./... || rc=$?
+hold
 text_of "$logdir/test.log" | tee "$logdir/test.txt"
+release
 echo "::endgroup::"
 record test "$rc" "$logdir/test.txt"
 if [ -n "$tests" ]; then

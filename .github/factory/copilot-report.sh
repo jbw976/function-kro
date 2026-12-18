@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
-# copilot-report.sh: posts verify's verdict, the review's findings and a
-# ledger as one check run on the Copilot PR's head commit. Runs no PR code.
+# copilot-report.sh: posts the verdict as the commit status "Copilot checks"
+# on the Copilot PR's head commit, which the factory branch's ruleset
+# requires, and verify's checks, the review's findings and a ledger as the
+# check run "Copilot ledger". Runs no PR code.
+#
+# The required result is a commit status because a check run made with the
+# workflow token lands in whichever Actions check suite is on the commit
+# (CI's, which waits for approval), and required checks only read the
+# latest suite per workflow, so it can show as Expected even when it passed.
 #
 # Env: GH_TOKEN, REPO, PR, ISSUE, HEAD_SHA, HEAD_REF, VERDICT (verdict.json,
 # missing when verify didn't finish), REVIEW (the review's output dir, missing
@@ -54,7 +61,7 @@ jq -n --arg pr "$PR" --arg issue "$ISSUE" --arg sha "$HEAD_SHA" --arg run "$RUN_
 conclusion=$(jq -r 'if .verify.pass and (.review.finished // false) and .blocking == 0 then "success" else "failure" end' ledger.json)
 jq -n --arg sha "$HEAD_SHA" --arg c "$conclusion" --slurpfile l ledger.json --argjson f "$findings" '
   $l[0] as $l |
-  {name: "Copilot checks", head_sha: $sha, status: "completed", conclusion: $c, details_url: $l.run,
+  {name: "Copilot ledger", head_sha: $sha, status: "completed", conclusion: $c, details_url: $l.run,
    output: {
      title: ("verify \(if $l.verify.pass then "passed" else "failed" end), " + (if $l.review == null then "no review"
        elif $l.review.finished then "\($l.blocking) blocking finding(s)" else "the review didn'"'"'t finish" end)),
@@ -66,5 +73,14 @@ jq -n --arg sha "$HEAD_SHA" --arg c "$conclusion" --slurpfile l ledger.json --ar
        ($f[] | "- \(.severity) `\(.file):\(.line)`: \(.question)")
      ] | join("\n")),
      text: ("Ledger:\n\n```json\n" + ($l | tostring) + "\n```")}}' > check-run.json
+jq --arg c "$conclusion" --arg url "$RUN_URL" '{state: $c, context: "Copilot checks", target_url: $url,
+  description: .output.title[0:140]}' check-run.json > status.json
+gh api -X POST "repos/${REPO}/statuses/${HEAD_SHA}" --input status.json --jq '"status: \(.context) \(.state)"'
 gh api -X POST "repos/${REPO}/check-runs" --input check-run.json --jq '"check run: \(.html_url)"'
+
+# The ledger has model names from Copilot's log, so it prints with workflow
+# commands off.
+stop_token=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
+echo "::stop-commands::${stop_token}"
 jq . ledger.json
+echo "::${stop_token}::"

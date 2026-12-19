@@ -1,8 +1,15 @@
 #!/usr/bin/env bash
 # copilot-pr.sh: finds the Copilot PR to check and the issue it fixes, and
 # writes that issue as task.md for the reviewer. It stops with a notice, and
-# so with no "Copilot checks" status at all, unless someone with write access
-# picked the issue's type.
+# so with no "Copilot checks" status at all, unless:
+# - the PR is open, from a copilot/ branch in this repo, into the default
+#   branch, and its head is still the commit CI ran for once every Copilot
+#   session on the branch has ended (waiting at most 10 minutes)
+# - it closes exactly one issue, in this repo and assigned to Copilot
+# - that issue has exactly one of type:test, type:bugfix, type:deps
+# - whoever applied that label last, whoever wrote the issue, and whoever
+#   changed its title or body since the label all have write access, and
+#   GitHub's kept edit history covers every change since the label
 #
 # Env: GH_TOKEN, REPO, PR (a number, or empty to look it up from BRANCH, the
 # branch CI ran for), HEAD_SHA (the commit CI ran for, empty for a manual
@@ -41,6 +48,12 @@ done
 gh api "repos/${REPO}/pulls/${PR}" > "$OUT/pr.json"
 head=$(jq -r .head.sha "$OUT/pr.json")
 [ -z "${HEAD_SHA:-}" ] || [ "$head" = "$HEAD_SHA" ] || stop "PR ${PR} moved on from ${HEAD_SHA} to ${head}"
+# The status lands on the head commit alone, and changing a PR's base later
+# runs no check again. So a PR stacked on another branch, whose head holds
+# that branch's unverified commits too, gets no status.
+into=$(jq -r .base.ref "$OUT/pr.json")
+default=$(gh api "repos/${REPO}" --jq .default_branch)
+[ "$into" = "$default" ] || stop "PR ${PR} is into ${into}, not ${default}"
 # The diff is Copilot's alone: from where its branch left the base.
 base=$(gh api "repos/${REPO}/compare/$(jq -r .base.sha "$OUT/pr.json")...${head}" --jq .merge_base_commit.sha)
 
@@ -80,10 +93,6 @@ gh api graphql -F n="$issue" -f o="${REPO%%/*}" -f r="${REPO##*/}" -f query='
       userContentEdits(last: 100) { totalCount nodes { editedAt editor { login } } }
     } }
   }' --jq '.data.repository.issue' > "$OUT/issue.json"
-# More history than one page means we can't see every edit, so we don't guess.
-for c in timelineItems userContentEdits; do
-  [ "$(jq ".${c}.totalCount" "$OUT/issue.json")" -le 100 ] || stop "issue ${issue} has more than 100 ${c}, too many to check"
-done
 type=$(jq -r '[.labels.nodes[].name | select(startswith("type:"))] | join(",")' "$OUT/issue.json")
 case $type in
   type:test | type:bugfix | type:deps) ;;
@@ -122,6 +131,13 @@ need_write() {
 label_at=$(jq -r --arg l "$type" '[.timelineItems.nodes[] | select(.__typename == "LabeledEvent" and .label.name == $l)] | last | .createdAt // empty' "$OUT/issue.json")
 setter=$(jq -r --arg l "$type" '[.timelineItems.nodes[] | select(.__typename == "LabeledEvent" and .label.name == $l)] | last | .actor.login // empty' "$OUT/issue.json")
 [ -n "$label_at" ] || stop "no labeled event for ${type} on issue ${issue}"
+# The newest 100 timeline items hold every one after the label we found. Edit
+# history is different: GitHub keeps the original and the newest 99
+# revisions, so once it's full, revisions between those two are gone, and
+# we stop if that gap could hold a change made since the label.
+kept_from=$(jq -r '.userContentEdits | if .totalCount >= 100 then [.nodes[].editedAt] | sort | .[1] // "" else "" end' "$OUT/issue.json")
+[ -z "$kept_from" ] || [[ ! $kept_from > $label_at ]] \
+  || stop "issue ${issue}'s kept edit history starts at ${kept_from}, after ${type} was applied at ${label_at}"
 need_write "$setter" "${type} on issue ${issue} was last applied"
 need_write "$(jq -r '.author.login // empty' "$OUT/issue.json")" "issue ${issue} was written"
 while IFS=$'\t' read -r at who; do
@@ -129,7 +145,7 @@ while IFS=$'\t' read -r at who; do
 done < <(jq -r --arg t "$label_at" '
   ([.userContentEdits.nodes[] | {at: .editedAt, who: (.editor.login // "")}]
    + [.timelineItems.nodes[] | select(.__typename == "RenamedTitleEvent") | {at: .createdAt, who: (.actor.login // "")}])
-  | .[] | select(.at > $t) | [.at, .who] | @tsv' "$OUT/issue.json")
+  | .[] | select(.at >= $t) | [.at, .who] | @tsv' "$OUT/issue.json")
 
 # HTML comments are cut, so the reviewer reads what a maintainer sees.
 jq -r '"# \(.title)\n\n\(.body // "" | gsub("<!--[\\s\\S]*?-->"; "") | gsub("<!--[\\s\\S]*$"; ""))"' \

@@ -230,7 +230,10 @@ jobs:
           OUT: ${{ runner.temp }}/report
         run: bash .github/factory/copilot-report.sh
 
+      # Report writes the ledger before posting the check run, so a failed
+      # post still leaves it here.
       - name: Upload the ledger
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ledger

@@ -90,7 +90,7 @@ gh api graphql -F n="$issue" -f o="${REPO%%/*}" -f r="${REPO##*/}" -f query='
           ... on RenamedTitleEvent { createdAt actor { login } }
         }
       }
-      userContentEdits(last: 100) { totalCount nodes { editedAt editor { login } } }
+      userContentEdits(first: 100) { totalCount nodes { editedAt editor { login } } }
     } }
   }' --jq '.data.repository.issue' > "$OUT/issue.json"
 type=$(jq -r '[.labels.nodes[].name | select(startswith("type:"))] | join(",")' "$OUT/issue.json")
@@ -134,10 +134,12 @@ setter=$(jq -r --arg l "$type" '[.timelineItems.nodes[] | select(.__typename == 
 # The newest 100 timeline items hold every one after the label we found. Edit
 # history is different: GitHub keeps the original and the newest 99
 # revisions, so once it's full, revisions between those two are gone, and
-# we stop if that gap could hold a change made since the label.
+# we stop unless the newest 99 began before the label's second. Timestamps
+# are whole seconds, so a lost revision in that same second could have come
+# after the label.
 kept_from=$(jq -r '.userContentEdits | if .totalCount >= 100 then [.nodes[].editedAt] | sort | .[1] // "" else "" end' "$OUT/issue.json")
-[ -z "$kept_from" ] || [[ ! $kept_from > $label_at ]] \
-  || stop "issue ${issue}'s kept edit history starts at ${kept_from}, after ${type} was applied at ${label_at}"
+[ -z "$kept_from" ] || [[ $kept_from < $label_at ]] \
+  || stop "issue ${issue}'s kept edit history starts at ${kept_from}, not before ${type} was applied at ${label_at}"
 need_write "$setter" "${type} on issue ${issue} was last applied"
 need_write "$(jq -r '.author.login // empty' "$OUT/issue.json")" "issue ${issue} was written"
 while IFS=$'\t' read -r at who; do

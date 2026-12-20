@@ -21,11 +21,11 @@ mkdir -p "$ctx" "$out"
 rm -rf target/.claude target/.github/instructions
 
 gh api "repos/${REPO}/pulls/${PR}" > "$RUNNER_TEMP/pr.json"
-# HTML comments are cut, as find cuts them from the issue, so the reviewer
-# reads only what a maintainer sees on the PR page.
+# Text GitHub doesn't show on the PR page is cut (visible.jq), as find cuts
+# it from the issue, so the reviewer reads what a maintainer sees.
 {
-  jq -r 'def visible: gsub("<!--[\\s\\S]*?-->"; "") | gsub("<!--[\\s\\S]*$"; "");
-    "# \(.title // "" | visible)\n\n\(.body // "" | visible)"' "$RUNNER_TEMP/pr.json"
+  jq -r -L factory/.github/factory 'include "visible"; "# \(.title // "" | visible)\n\n\(.body // "" | visible)"' \
+    "$RUNNER_TEMP/pr.json"
   echo
   echo "## Linked issue"
   echo
@@ -47,6 +47,13 @@ git -C target diff "$BASE_SHA" "$HEAD_SHA" > "$ctx/diff.patch"
   cat "$reviewer/rules/function-kro.md"
 } > "$ctx/rules.md"
 cp "$reviewer/posting-bar.md" "$reviewer/calibration.md" "$ctx/"
+
+# Commands the reviewer runs, PR test code included, may not write the PR
+# checkout at all, or they could plant a nested CLAUDE.md that Claude Code
+# then loads as instructions, or chmod target/. Claude Code's own Write and
+# Edit tools still can, for scratch tests. The sandbox only honors an
+# absolute path here ("." does nothing), so it's filled in per run.
+jq --arg pr "$PWD/target" '.sandbox.filesystem.denyWrite = [$pr]' "$reviewer/settings.json" > "$RUNNER_TEMP/settings.json"
 
 sed "s#CONTEXT_DIR#$ctx#g" "$reviewer/prompt.md" > "$RUNNER_TEMP/prompt.md"
 jq -n \

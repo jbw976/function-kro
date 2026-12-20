@@ -6,9 +6,11 @@ PR's code, so they're untrusted: this checks their shape and size, never
 approves or requests changes, and escapes HTML comment openers. GitHub rejects a
 whole review if one comment targets a line outside the diff, so comments on such
 lines move into the summary instead. It posts nothing for a review
-copilot-report.sh doesn't count, and nothing when a factory review of the same
-head commit is already on the PR. Adapted from Modelplane's post_review.py, by
-way of the review bake-off.
+copilot-report.sh doesn't count, and nothing when the newest factory review of
+the same head commit came from the same reviewer commit with the same number
+of blocking findings. It writes what it did to --outcome, and copilot-report.sh
+counts only a review that is on the PR. Adapted from Modelplane's
+post_review.py, by way of the review bake-off.
 """
 
 import argparse
@@ -83,17 +85,29 @@ def unfinished(d):
     return None
 
 
-def already_reviewed(repo, pr, head):
-    """Whether a factory review of this head commit is already on the PR. A
-    rerun on the same head posts nothing new; a new head gets its own review."""
+def marker(reviewer, blocking):
+    """What a review records about itself, at the end of its body. Findings
+    and the summary have every `<!--` escaped, so only this script writes a
+    comment into the body."""
+    return f"<!-- factory-review reviewer={reviewer} blocking={blocking} -->"
+
+
+MARKER = re.compile(r"<!-- factory-review reviewer=([0-9a-f]{40}) blocking=(\d+) -->")
+
+
+def latest_review(repo, pr, head):
+    """(reviewer commit, blocking count) of the newest factory review of this
+    head commit on the PR, or None."""
     out = gh("api", "--paginate", "--slurp", f"repos/{repo}/pulls/{pr}/reviews?per_page=100")
     reviews = [r for page in json.loads(out) for r in page]
-    return any(
-        r.get("commit_id") == head
-        and (r.get("user") or {}).get("login") == "github-actions[bot]"
-        and (r.get("body") or "").startswith(HEADER)
-        for r in reviews
-    )
+    latest = None
+    for r in reviews:
+        body = r.get("body") or ""
+        m = MARKER.search(body)
+        if (r.get("commit_id") == head and (r.get("user") or {}).get("login") == "github-actions[bot]"
+                and body.startswith(HEADER) and m):
+            latest = (m.group(1), int(m.group(2)))
+    return latest
 
 
 def compose(head, summary, groups, footer):
@@ -129,19 +143,28 @@ def main():
     ap.add_argument("--repo", required=True)
     ap.add_argument("--pr", required=True, type=int)
     ap.add_argument("--dir", required=True)
+    ap.add_argument("--outcome", required=True, help="where to write what this run did, for copilot-report.sh")
     args = ap.parse_args()
     d = pathlib.Path(args.dir)
+
+    def outcome(on_pr, action, why=""):
+        pathlib.Path(args.outcome).write_text(json.dumps({"on_pr": on_pr, "action": action, "why": why}))
+        print(f"{action}{': ' + why if why else ''}", file=sys.stderr)
+        return 0
 
     meta = json.loads((d / "meta.json").read_text())
     why = unfinished(d)
     if why:
-        print(f"the review doesn't count ({why}); not posting", file=sys.stderr)
-        return 0
+        return outcome(False, "not posted", f"the review doesn't count ({why})")
     cost = json.loads((d / "cost.json").read_text())
     answer = json.loads((d / "findings.json").read_text())
-    if already_reviewed(args.repo, args.pr, meta["head"]):
-        print(f"a factory review of {meta['head']} is already on PR {args.pr}; not posting", file=sys.stderr)
-        return 0
+    blocking = sum(1 for f in answer["findings"] if isinstance(f, dict) and f.get("severity") == "blocking")
+    # A rerun of the same head from the same reviewer commit that reaches the
+    # same verdict adds nothing. Anything else gets a new review, so the
+    # newest review on the PR always agrees with the status.
+    key = (meta["reviewer_commit"], blocking)
+    if latest_review(args.repo, args.pr, meta["head"]) == key:
+        return outcome(True, "skipped", f"a factory review of {meta['head']} with the same reviewer commit and verdict is already on PR {args.pr}")
 
     summary = unmark(str(answer.get("summary", "")))[:MAX_SUMMARY]
     valid = commentable(args.repo, args.pr)
@@ -159,16 +182,16 @@ def main():
         if (path, line) in valid:
             comments.append({"path": path, "line": line, "side": "RIGHT", "body": body})
         else:
-            moved.append(f"**`{path}` line {line}:** {body}")
+            moved.append(f"**`{unmark(path)}` line {line}:** {body}")
 
     footer = (
         f"<sub>Cost ${cost.get('total_cost_usd') or 0:.2f}, {cost.get('num_turns') or 0} turns, "
-        f"{(cost.get('duration_ms') or 0) / 60000:.1f} min. Reviewer commit {meta['reviewer_commit'][:12]}, "
-        f"run {meta['run_id']}."
+        f"{(cost.get('duration_ms') or 0) / 60000:.1f} min. {blocking} blocking finding(s). "
+        f"Reviewer commit {meta['reviewer_commit'][:12]}, run {meta['run_id']}."
     )
     if dropped:
         footer += f" {dropped} malformed or over-cap findings dropped."
-    footer += "</sub>"
+    footer += "</sub>\n" + marker(*key)
     outside = ("Findings on lines outside the diff:", moved)
     review = {"commit_id": meta["head"], "event": "COMMENT",
               "body": compose(meta["head"], summary, [outside], footer), "comments": comments}
@@ -176,15 +199,19 @@ def main():
     try:
         gh("api", "-X", "POST", f"repos/{args.repo}/pulls/{args.pr}/reviews", "--input", "-", data=json.dumps(review))
     except RuntimeError as e:
+        # GitHub may have made the review and still answered with an error,
+        # so look again before posting a second one.
+        if latest_review(args.repo, args.pr, meta["head"]) == key:
+            return outcome(True, "posted", f"the first post answered with an error, but the review is on the PR: {e}")
         # One bad line rejects the whole review. Retry with every comment in
         # the summary rather than lose the review.
         print(f"first post failed, retrying without inline comments: {e}", file=sys.stderr)
-        refused = [f"**`{c['path']}` line {c['line']}:** {c['body']}" for c in comments]
+        refused = [f"**`{unmark(c['path'])}` line {c['line']}:** {c['body']}" for c in comments]
         review["body"] = compose(meta["head"], summary, [outside, ("Inline comments that GitHub refused:", refused)], footer)
         review["comments"] = []
         gh("api", "-X", "POST", f"repos/{args.repo}/pulls/{args.pr}/reviews", "--input", "-", data=json.dumps(review))
-    print(f"posted {len(comments)} inline comments, {len(moved)} moved to the summary, {dropped} dropped")
-    return 0
+        comments = []
+    return outcome(True, "posted", f"{len(comments)} inline comments, {len(moved)} moved to the summary, {dropped} dropped")
 
 
 if __name__ == "__main__":

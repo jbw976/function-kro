@@ -149,8 +149,9 @@ done < <(jq -r --arg t "$label_at" '
    + [.timelineItems.nodes[] | select(.__typename == "RenamedTitleEvent") | {at: .createdAt, who: (.actor.login // "")}])
   | .[] | select(.at >= $t) | [.at, .who] | @tsv' "$OUT/issue.json")
 
-# HTML comments are cut, so the reviewer reads what a maintainer sees.
-jq -r '"# \(.title)\n\n\(.body // "" | gsub("<!--[\\s\\S]*?-->"; "") | gsub("<!--[\\s\\S]*$"; ""))"' \
+# Text GitHub doesn't show on the page is cut (visible.jq), so the reviewer
+# reads what a maintainer sees.
+jq -r -L "$(dirname "$0")" 'include "visible"; "# \(.title // "" | visible)\n\n\(.body // "" | visible)"' \
   "$OUT/issue.json" > "$OUT/task.md"
 
 echo "PR ${PR} (issue ${issue}, ${type} applied by ${setter}): ${base}..${head}"

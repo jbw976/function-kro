@@ -153,13 +153,22 @@ jobs:
           path: factory
           persist-credentials: false
 
-      - name: Checkout the PR
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ needs.find.outputs.head-sha }}
-          path: target
-          fetch-depth: 0
-          persist-credentials: false
+      # Plain git rather than actions/checkout: the checkout action's post
+      # step runs git in its directory at the end of the job, and git outside
+      # the sandbox must never run in a tree PR code has written to. The
+      # token goes in the environment for this one fetch, never into
+      # target/.git/config.
+      - name: Fetch the PR
+        env:
+          TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ needs.find.outputs.head-sha }}
+        run: |
+          git init -q target
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)" \
+            git -C target fetch -q --no-tags "https://github.com/${REPO}" "$HEAD_SHA"
+          git -C target checkout -q --detach "$HEAD_SHA"
 
       - name: Download the task
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -230,18 +239,24 @@ jobs:
             --add-dir ${{ runner.temp }}/context
             --allowedTools Bash,Read,Glob,Grep,Edit,Write,Agent,Task
             --disallowedTools WebFetch,WebSearch
-            --settings ${{ github.workspace }}/factory/.github/factory/reviewer/settings.json
+            --settings ${{ runner.temp }}/settings.json
             --setting-sources project
             --strict-mcp-config
             --json-schema '${{ steps.prep.outputs.schema }}'
 
-      # PR code ran in target/ and could write its .git (a commondir with
-      # its own config, for one), and git or the checkout action's cleanup
-      # would act on that outside the sandbox. So target/ goes before any
-      # later step runs, and nothing after the review runs git on it.
-      - name: Put the PR checkout away
+      # PR code ran in target/. The sandbox keeps it from writing there, but
+      # should that ever fail, a planted .git (a commondir with its own
+      # config, for one) would run commands for any git outside the
+      # sandbox. So target/ goes as root, whatever its permissions, before
+      # any later step runs, and the job fails if it's still there.
+      - name: Remove the PR checkout
         if: always()
-        run: mv target "$RUNNER_TEMP/reviewed-pr"
+        run: |
+          sudo rm -rf -- "${GITHUB_WORKSPACE}/target"
+          if [ -e "${GITHUB_WORKSPACE}/target" ]; then
+            echo "::error::target/ is still there after removing it."
+            exit 1
+          fi
 
       # The transcript stays out of the artifact, which anyone can download
       # on a public repo; only the answer, the cost and meta.json go up.
@@ -258,9 +273,10 @@ jobs:
           if [ -n "$LOG" ] && [ -f "$LOG" ]; then
             jq --arg conclusion "$CONCLUSION" '[.[] | select(.type == "result")] | last | {conclusion: $conclusion, subtype, is_error, total_cost_usd, duration_ms, num_turns}' "$LOG" > "$out/cost.json" || true
             # A sandbox that can't start fails every command, which leaves the
-            # reviewers unable to build or test. Record it with the cost.
-            fails=$(grep -c 'apply-seccomp\|sandbox.*unavailable' "$LOG" || true)
-            jq --argjson n "${fails:-0}" '. + {sandbox_failures: $n}' "$out/cost.json" > "$out/cost2.json" && mv "$out/cost2.json" "$out/cost.json"
+            # reviewers unable to build or test. Record it with the cost. If
+            # the count fails, sandbox_failures stays out and the status is red.
+            fails=$(jq -f factory/.github/factory/sandbox-failures.jq "$LOG")
+            jq --argjson n "$fails" '. + {sandbox_failures: $n}' "$out/cost.json" > "$out/cost2.json" && mv "$out/cost2.json" "$out/cost.json"
             cat "$out/cost.json"
           fi
 
@@ -275,11 +291,13 @@ jobs:
   report:
     needs: [find, verify, review]
     if: ${{ !cancelled() && needs.find.outputs.go == 'true' }}
-    # One report at a time per PR, whichever trigger started the run, so
-    # post-review.py's check for an earlier review of the same head can't
-    # race another run's post.
+    # One report at a time per PR and head, whichever trigger started the
+    # run, so post-review.py's check for an earlier review of the same head
+    # can't race another run's post. Reports for different heads never share
+    # a group, so a newer head's pending report can't be cancelled by a
+    # third run for an older one.
     concurrency:
-      group: copilot-report-${{ needs.find.outputs.pr }}
+      group: copilot-report-${{ needs.find.outputs.pr }}-${{ needs.find.outputs.head-sha }}
       cancel-in-progress: false
     runs-on: ubuntu-26.04
     timeout-minutes: 10
@@ -311,7 +329,23 @@ jobs:
           name: review
           path: ${{ runner.temp }}/results/review
 
+      # The review goes up before the status, because the status only
+      # counts a review that is on the PR. post-review.py writes what it did
+      # to POSTED. A failed post leaves no POSTED, so report still runs and
+      # posts a red status.
+      - name: Post the review
+        if: ${{ !cancelled() && needs.review.result == 'success' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ needs.find.outputs.pr }}
+          REVIEW: ${{ runner.temp }}/results/review
+          POSTED: ${{ runner.temp }}/results/posted.json
+        run: python3 .github/factory/post-review.py --repo "$REPO" --pr "$PR" --dir "$REVIEW" --outcome "$POSTED"
+
       - name: Report
+        if: ${{ !cancelled() }}
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -321,21 +355,11 @@ jobs:
           HEAD_REF: ${{ needs.find.outputs.head-ref }}
           VERDICT: ${{ runner.temp }}/results/verdict/verdict.json
           REVIEW: ${{ runner.temp }}/results/review
+          REVIEW_RESULT: ${{ needs.review.result }}
+          POSTED: ${{ runner.temp }}/results/posted.json
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           OUT: ${{ runner.temp }}/report
         run: bash .github/factory/copilot-report.sh
-
-      # One COMMENT review with the findings inline, after the status, so a
-      # failed post can't keep the PR from its verdict. post-review.py posts
-      # nothing when the review didn't finish.
-      - name: Post the review
-        if: ${{ !cancelled() && needs.review.result == 'success' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          PR: ${{ needs.find.outputs.pr }}
-          REVIEW: ${{ runner.temp }}/results/review
-        run: python3 .github/factory/post-review.py --repo "$REPO" --pr "$PR" --dir "$REVIEW"
 
       # Report writes the ledger before posting the check run, so a failed
       # post still leaves it here.

@@ -5,8 +5,10 @@ Runs in a job with no model. The findings come from a run that read and ran the
 PR's code, so they're untrusted: this checks their shape and size, never
 approves or requests changes, and escapes HTML comment openers. GitHub rejects a
 whole review if one comment targets a line outside the diff, so comments on such
-lines move into the summary instead. Adapted from Modelplane's post_review.py,
-by way of the review bake-off.
+lines move into the summary instead. It posts nothing for a review
+copilot-report.sh doesn't count, and nothing when a factory review of the same
+head commit is already on the PR. Adapted from Modelplane's post_review.py, by
+way of the review bake-off.
 """
 
 import argparse
@@ -19,6 +21,9 @@ import sys
 MAX_COMMENTS = 25
 MAX_COMMENT = 4_000
 MAX_SUMMARY = 6_000
+# GitHub refuses a review body over 65,536 characters.
+MAX_BODY = 60_000
+HEADER = "**Factory review**"
 HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(?P<start>\d+)(?:,(?P<count>\d+))? @@")
 
 
@@ -56,6 +61,69 @@ def unmark(text):
     return text.replace("<!--", "&lt;!--")
 
 
+def unfinished(d):
+    """Why copilot-report.sh calls this review unfinished or its sandbox failed,
+    or None when the review counts. The two must agree, or the PR would show a
+    review for a run its status says didn't count."""
+    try:
+        answer = json.loads((d / "findings.json").read_text())
+    except FileNotFoundError:
+        return "no findings.json"
+    except (OSError, ValueError):
+        return "findings.json isn't JSON"
+    if not isinstance(answer, dict) or not isinstance(answer.get("findings"), list):
+        return "findings.json has no findings list"
+    try:
+        failures = json.loads((d / "cost.json").read_text()).get("sandbox_failures")
+    except (OSError, ValueError, AttributeError):
+        failures = None
+    # jq's == 0 is false for false; Python's isn't.
+    if failures != 0 or isinstance(failures, bool):
+        return f"sandbox_failures is {failures}, not 0"
+    return None
+
+
+def already_reviewed(repo, pr, head):
+    """Whether a factory review of this head commit is already on the PR. A
+    rerun on the same head posts nothing new; a new head gets its own review."""
+    out = gh("api", "--paginate", "--slurp", f"repos/{repo}/pulls/{pr}/reviews?per_page=100")
+    reviews = [r for page in json.loads(out) for r in page]
+    return any(
+        r.get("commit_id") == head
+        and (r.get("user") or {}).get("login") == "github-actions[bot]"
+        and (r.get("body") or "").startswith(HEADER)
+        for r in reviews
+    )
+
+
+def compose(head, summary, groups, footer):
+    """The review body: the summary, then each (heading, items) group, then
+    the footer. Items are dropped from the end until the body fits GitHub's
+    limit, and the body says how many were left out."""
+    kept = [list(items) for _, items in groups]
+    left_out = 0
+    while True:
+        lines = [f"{HEADER} of {head[:12]}.", "", summary]
+        for (heading, _), items in zip(groups, kept):
+            if items:
+                lines += ["", heading, ""] + [f"- {i}" for i in items]
+        if left_out:
+            lines += ["", f"{left_out} more finding(s) didn't fit here. They're in findings.json in the run's `review` artifact."]
+        lines += ["", footer]
+        body = "\n".join(lines)
+        if len(body) <= MAX_BODY:
+            return body
+        for items in reversed(kept):
+            if items:
+                items.pop()
+                left_out += 1
+                break
+        else:
+            # The summary and footer are capped well under the limit, so
+            # this only guards against a future change to those caps.
+            return body[:MAX_BODY]
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--repo", required=True)
@@ -65,28 +133,21 @@ def main():
     d = pathlib.Path(args.dir)
 
     meta = json.loads((d / "meta.json").read_text())
-    cost = {}
-    if (d / "cost.json").exists():
-        try:
-            cost = json.loads((d / "cost.json").read_text())
-        except json.JSONDecodeError:
-            cost = {}
-    if not (d / "findings.json").exists():
-        # A run without findings output (budget hit, error) posts nothing. Its
-        # artifact holds the log.
-        print("no findings.json; not posting", file=sys.stderr)
-        print(json.dumps(cost))
+    why = unfinished(d)
+    if why:
+        print(f"the review doesn't count ({why}); not posting", file=sys.stderr)
         return 0
+    cost = json.loads((d / "cost.json").read_text())
     answer = json.loads((d / "findings.json").read_text())
+    if already_reviewed(args.repo, args.pr, meta["head"]):
+        print(f"a factory review of {meta['head']} is already on PR {args.pr}; not posting", file=sys.stderr)
+        return 0
 
     summary = unmark(str(answer.get("summary", "")))[:MAX_SUMMARY]
-    findings = answer.get("findings", [])
-    if not isinstance(findings, list):
-        findings = []
     valid = commentable(args.repo, args.pr)
 
     comments, moved, dropped = [], [], 0
-    for f in findings:
+    for f in answer["findings"]:
         try:
             path, line, body = str(f["path"]), int(f["line"]), unmark(str(f["body"]))[:MAX_COMMENT]
         except (KeyError, TypeError, ValueError):
@@ -100,9 +161,6 @@ def main():
         else:
             moved.append(f"**`{path}` line {line}:** {body}")
 
-    parts = [f"**Factory review** of {meta['head'][:12]}.", "", summary]
-    if moved:
-        parts += ["", "Findings on lines outside the diff:", ""] + [f"- {m}" for m in moved]
     footer = (
         f"<sub>Cost ${cost.get('total_cost_usd') or 0:.2f}, {cost.get('num_turns') or 0} turns, "
         f"{(cost.get('duration_ms') or 0) / 60000:.1f} min. Reviewer commit {meta['reviewer_commit'][:12]}, "
@@ -110,8 +168,10 @@ def main():
     )
     if dropped:
         footer += f" {dropped} malformed or over-cap findings dropped."
-    parts += ["", footer + "</sub>"]
-    review = {"commit_id": meta["head"], "event": "COMMENT", "body": "\n".join(parts), "comments": comments}
+    footer += "</sub>"
+    outside = ("Findings on lines outside the diff:", moved)
+    review = {"commit_id": meta["head"], "event": "COMMENT",
+              "body": compose(meta["head"], summary, [outside], footer), "comments": comments}
 
     try:
         gh("api", "-X", "POST", f"repos/{args.repo}/pulls/{args.pr}/reviews", "--input", "-", data=json.dumps(review))
@@ -119,8 +179,8 @@ def main():
         # One bad line rejects the whole review. Retry with every comment in
         # the summary rather than lose the review.
         print(f"first post failed, retrying without inline comments: {e}", file=sys.stderr)
-        extra = [f"- **`{c['path']}` line {c['line']}:** {c['body']}" for c in comments]
-        review["body"] = "\n".join(parts[:-2] + ["", "Inline comments that GitHub refused:", ""] + extra + parts[-2:])
+        refused = [f"**`{c['path']}` line {c['line']}:** {c['body']}" for c in comments]
+        review["body"] = compose(meta["head"], summary, [outside, ("Inline comments that GitHub refused:", refused)], footer)
         review["comments"] = []
         gh("api", "-X", "POST", f"repos/{args.repo}/pulls/{args.pr}/reviews", "--input", "-", data=json.dumps(review))
     print(f"posted {len(comments)} inline comments, {len(moved)} moved to the summary, {dropped} dropped")

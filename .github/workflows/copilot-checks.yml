@@ -15,8 +15,8 @@ name: Copilot checks
 # branch, never from the PR. verify runs PR code with no secret and a
 # read-only token. review runs only after verify passed, with a read-only
 # token; only its Review step gets the model key, and Claude Code's sandbox
-# hides it from every command the reviewer runs. report holds the only write token
-# and runs no PR code or model.
+# hides it from every command the reviewer runs. report holds the only write
+# token and runs no PR code or model.
 on:
   workflow_run:
     workflows: [CI]
@@ -29,6 +29,10 @@ on:
         type: number
 
 permissions: {}
+
+env:
+  # The reviewer's model; report records it in the ledger.
+  REVIEW_MODEL: claude-opus-5-5
 
 jobs:
   find:
@@ -185,6 +189,9 @@ jobs:
         with:
           version: ${{ steps.prep.outputs.lint }}
           install-only: true
+          # Sandboxed PR code can write ~/.cache, so this job neither restores
+          # nor saves a cache that other jobs would read.
+          skip-cache: true
 
       # Commands in the sandbox reach only the Go module proxy, so the module
       # cache is filled first, and later commands may not switch toolchains.
@@ -206,7 +213,7 @@ jobs:
       # An unfinished review leaves no findings.json, and report then fails
       # "Copilot checks", so this step may fail without failing the job.
       - name: Review
-        id: claude
+        id: reviewer
         continue-on-error: true
         uses: anthropics/claude-code-action/base-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
         env:
@@ -217,7 +224,7 @@ jobs:
           anthropic_api_key: ${{ secrets.MODEL_API_KEY }}
           prompt_file: ${{ runner.temp }}/prompt.md
           claude_args: >-
-            --model claude-opus-5-5
+            --model ${{ env.REVIEW_MODEL }}
             --max-budget-usd 5
             --agents ${{ runner.temp }}/agents.json
             --add-dir ${{ runner.temp }}/context
@@ -228,18 +235,27 @@ jobs:
             --strict-mcp-config
             --json-schema '${{ steps.prep.outputs.schema }}'
 
+      # PR code ran in target/ and could write its .git (a commondir with
+      # its own config, for one), and git or the checkout action's cleanup
+      # would act on that outside the sandbox. So target/ goes before any
+      # later step runs, and nothing after the review runs git on it.
+      - name: Put the PR checkout away
+        if: always()
+        run: mv target "$RUNNER_TEMP/reviewed-pr"
+
+      # The transcript stays out of the artifact, which anyone can download
+      # on a public repo; only the answer, the cost and meta.json go up.
       - name: Collect the output
         if: always()
         env:
-          ANSWER: ${{ steps.claude.outputs.structured_output }}
-          LOG: ${{ steps.claude.outputs.execution_file }}
-          CONCLUSION: ${{ steps.claude.outputs.conclusion }}
+          ANSWER: ${{ steps.reviewer.outputs.structured_output }}
+          LOG: ${{ steps.reviewer.outputs.execution_file }}
+          CONCLUSION: ${{ steps.reviewer.outputs.conclusion }}
         run: |
           out="$RUNNER_TEMP/out"
           mkdir -p "$out"
           if [ -n "$ANSWER" ]; then printf '%s' "$ANSWER" > "$out/findings.json"; fi
           if [ -n "$LOG" ] && [ -f "$LOG" ]; then
-            cp "$LOG" "$out/execution.json"
             jq --arg conclusion "$CONCLUSION" '[.[] | select(.type == "result")] | last | {conclusion: $conclusion, subtype, is_error, total_cost_usd, duration_ms, num_turns}' "$LOG" > "$out/cost.json" || true
             # A sandbox that can't start fails every command, which leaves the
             # reviewers unable to build or test. Record it with the cost.
@@ -247,7 +263,6 @@ jobs:
             jq --argjson n "${fails:-0}" '. + {sandbox_failures: $n}' "$out/cost.json" > "$out/cost2.json" && mv "$out/cost2.json" "$out/cost.json"
             cat "$out/cost.json"
           fi
-          git -C target status --porcelain > "$out/leftover.txt" || true
 
       - name: Upload the review
         if: always()
@@ -260,6 +275,12 @@ jobs:
   report:
     needs: [find, verify, review]
     if: ${{ !cancelled() && needs.find.outputs.go == 'true' }}
+    # One report at a time per PR, whichever trigger started the run, so
+    # post-review.py's check for an earlier review of the same head can't
+    # race another run's post.
+    concurrency:
+      group: copilot-report-${{ needs.find.outputs.pr }}
+      cancel-in-progress: false
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:

@@ -21,10 +21,11 @@ mkdir -p "$ctx" "$out"
 rm -rf target/.claude target/.github/instructions
 
 gh api "repos/${REPO}/pulls/${PR}" > "$RUNNER_TEMP/pr.json"
+# HTML comments are cut, as find cuts them from the issue, so the reviewer
+# reads only what a maintainer sees on the PR page.
 {
-  echo "# $(jq -r .title "$RUNNER_TEMP/pr.json")"
-  echo
-  jq -r '.body // ""' "$RUNNER_TEMP/pr.json"
+  jq -r 'def visible: gsub("<!--[\\s\\S]*?-->"; "") | gsub("<!--[\\s\\S]*$"; "");
+    "# \(.title // "" | visible)\n\n\(.body // "" | visible)"' "$RUNNER_TEMP/pr.json"
   echo
   echo "## Linked issue"
   echo

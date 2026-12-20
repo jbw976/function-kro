@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -19,6 +20,13 @@ import (
 	"github.com/crossplane/function-sdk-go/resource"
 	"github.com/crossplane/function-sdk-go/response"
 )
+
+// equateJSONErrorWording makes cmp treat the two wordings of a JSON decoding
+// error as equal. The JSON library Crossplane's function SDK decodes input with
+// randomly says either "cannot" or "unable to" each time it makes an error.
+var equateJSONErrorWording = cmp.Transformer("EquateJSONErrorWording", func(s string) string {
+	return strings.ReplaceAll(s, "json: unable to ", "json: cannot ")
+})
 
 // buildSchema creates an OpenAPI v3 schema with standard apiVersion, kind, and
 // metadata fields. additionalProps is a raw JSON fragment for extra top-level
@@ -147,6 +155,52 @@ func TestRunFunction(t *testing.T) {
 		args   args
 		want   want
 	}{
+		"InvalidResourceGraphInput": {
+			reason: "The function should return a fatal result when a ResourceGraph input fails to decode",
+			args: args{
+				req: &fnv1.RunFunctionRequest{
+					Meta: &fnv1.RequestMeta{Tag: "test"},
+					Input: resource.MustStructJSON(`{
+						"apiVersion": "kro.fn.crossplane.io/v1alpha1",
+						"kind": "ResourceGraph",
+						"resources": "not-a-list"
+					}`),
+				},
+			},
+			want: want{
+				rsp: &fnv1.RunFunctionResponse{
+					Meta: &fnv1.ResponseMeta{Tag: "test", Ttl: durationpb.New(response.DefaultTTL)},
+					Results: []*fnv1.Result{{
+						Severity: fnv1.Severity_SEVERITY_FATAL,
+						Message:  "cannot get Function input from *v1.RunFunctionRequest: cannot get function input *v1alpha1.ResourceGraph from *v1.RunFunctionRequest: cannot unmarshal JSON from *structpb.Struct into *v1alpha1.ResourceGraph: json: cannot unmarshal JSON string into Go value of type []*v1alpha1.Resource",
+						Target:   fnv1.Target_TARGET_COMPOSITE.Enum(),
+					}},
+				},
+			},
+		},
+		"InvalidGraphInput": {
+			reason: "The function should return a fatal result when a Graph input fails to decode",
+			args: args{
+				req: &fnv1.RunFunctionRequest{
+					Meta: &fnv1.RequestMeta{Tag: "test"},
+					Input: resource.MustStructJSON(`{
+						"apiVersion": "kro.fn.crossplane.io/v1alpha1",
+						"kind": "Graph",
+						"nodes": "not-a-list"
+					}`),
+				},
+			},
+			want: want{
+				rsp: &fnv1.RunFunctionResponse{
+					Meta: &fnv1.ResponseMeta{Tag: "test", Ttl: durationpb.New(response.DefaultTTL)},
+					Results: []*fnv1.Result{{
+						Severity: fnv1.Severity_SEVERITY_FATAL,
+						Message:  "cannot get Function input from *v1.RunFunctionRequest: cannot get function input *v1alpha1.Graph from *v1.RunFunctionRequest: cannot unmarshal JSON from *structpb.Struct into *v1alpha1.Graph: json: cannot unmarshal JSON string into Go value of type []v1alpha1.Node",
+						Target:   fnv1.Target_TARGET_COMPOSITE.Enum(),
+					}},
+				},
+			},
+		},
 		"MissingSchemas": {
 			reason: "The function should return requirements when schemas are not yet available",
 			args: args{
@@ -6339,7 +6393,7 @@ func TestRunFunction(t *testing.T) {
 			})
 			rsp, err := f.RunFunction(tc.args.ctx, tc.args.req)
 
-			if diff := cmp.Diff(tc.want.rsp, rsp, protocmp.Transform()); diff != "" {
+			if diff := cmp.Diff(tc.want.rsp, rsp, protocmp.Transform(), equateJSONErrorWording); diff != "" {
 				t.Errorf("%s\nf.RunFunction(...): -want rsp, +got rsp:\n%s", tc.reason, diff)
 			}
 

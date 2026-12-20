@@ -1,9 +1,9 @@
 name: Copilot checks
 
 # Runs the factory's verify and reviewer on a PR Copilot cloud agent opened,
-# and posts the verdict as the commit status "Copilot checks" (required on
-# factory) and the findings and a ledger as a check run on the PR's head
-# commit:
+# posts the verdict as the commit status "Copilot checks" (required on
+# factory) and a ledger as a check run on the PR's head commit, and posts the
+# reviewer's findings as one COMMENT review:
 #
 #   find -> verify -> review -> report
 #
@@ -11,11 +11,12 @@ name: Copilot checks
 # push to a PR even while CI itself waits for "Approve and run workflows",
 # and it needs no click. find then waits for Copilot's session to finish, and
 # only the run for the commit the session left goes on. This workflow, the
-# scripts and the reviewer's instructions (.claude/, AGENTS.md) always come
-# from the default branch, never from the PR. verify runs PR code with no
-# secret and a read-only token. review runs it only inside the Firecracker
-# VM, with the model key held outside it. report holds the only write token
-# and runs no PR code.
+# scripts and the reviewer's prompts and rules always come from the default
+# branch, never from the PR. verify runs PR code with no secret and a
+# read-only token. review runs only after verify passed, with a read-only
+# token; only its Review step gets the model key, and Claude Code's sandbox
+# hides it from every command the reviewer runs. report holds the only write token
+# and runs no PR code or model.
 on:
   workflow_run:
     workflows: [CI]
@@ -28,11 +29,6 @@ on:
         type: number
 
 permissions: {}
-
-env:
-  MODEL: ${{ vars.MODEL_NAME || 'claude-sonnet-5-5' }}
-  MODEL_BASE_URL: ${{ vars.MODEL_BASE_URL || 'https://api.anthropic.com' }}
-  MODEL_API_FORMAT: ${{ vars.MODEL_API_FORMAT || 'anthropic' }}
 
 jobs:
   find:
@@ -131,23 +127,34 @@ jobs:
           verdict: verdict
           type: ${{ needs.find.outputs.type }}
 
+  # The reviewer from the review bake-off: a coordinator and three
+  # fresh-context reviewers in Claude Code, run as it ran there. Its prompts
+  # and rules are in .github/factory/reviewer/.
   review:
     needs: [find, verify]
-    runs-on: ubuntu-26.04
-    timeout-minutes: 35
+    # Claude Code's sandbox can't start a nested user namespace on
+    # ubuntu-26.04 (apply-seccomp: write /proc/self/setgroups ... Permission
+    # denied), so every sandboxed command fails there.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     permissions:
       contents: read
+      pull-requests: read
     steps:
+      # factory and the PR sit side by side, so Claude Code, which starts in
+      # target/, finds no factory CLAUDE.md or .claude/ above it.
       - name: Checkout factory
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          path: factory
           persist-credentials: false
 
-      - name: Checkout the base commit
+      - name: Checkout the PR
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ needs.find.outputs.base-sha }}
+          ref: ${{ needs.find.outputs.head-sha }}
           path: target
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Download the task
@@ -156,27 +163,93 @@ jobs:
           name: task
           path: ${{ runner.temp }}/task
 
-      - name: Download the change
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: copilot-change
-          path: ${{ runner.temp }}/change
+      - name: Prepare the context
+        id: prep
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ needs.find.outputs.pr }}
+          BASE_SHA: ${{ needs.find.outputs.base-sha }}
+          HEAD_SHA: ${{ needs.find.outputs.head-sha }}
+          TASK: ${{ runner.temp }}/task/task.md
+        run: bash factory/.github/factory/prepare-review.sh
 
-      - name: Run the reviewer
-        uses: ./.github/actions/agent-vm
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
-          role: review
-          type: ${{ needs.find.outputs.type }}
-          task: ${{ runner.temp }}/task/task.md
-          diff: ${{ runner.temp }}/change/diff.patch
-          max-turns: 30
-          timeout-minutes: 20
-          model: ${{ env.MODEL }}
-          model-base-url: ${{ env.MODEL_BASE_URL }}
-          model-api-format: ${{ env.MODEL_API_FORMAT }}
-          model-api-key: ${{ secrets.MODEL_API_KEY }}
+          go-version: ${{ steps.prep.outputs.go }}
+          cache: false
 
-      - name: Upload the findings
+      - name: Install golangci-lint
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
+        with:
+          version: ${{ steps.prep.outputs.lint }}
+          install-only: true
+
+      # Commands in the sandbox reach only the Go module proxy, so the module
+      # cache is filled first, and later commands may not switch toolchains.
+      - name: Download modules
+        working-directory: target
+        run: |
+          go mod download
+          echo "GOTOOLCHAIN=local" >> "$GITHUB_ENV"
+          echo "GOFLAGS=-modcacherw" >> "$GITHUB_ENV"
+
+      - name: Prepare the sandbox
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends bubblewrap socat > /dev/null
+          # Ubuntu doesn't let bubblewrap create user namespaces otherwise.
+          sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0
+          mkdir -p ~/go/pkg ~/.cache
+
+      # An unfinished review leaves no findings.json, and report then fails
+      # "Copilot checks", so this step may fail without failing the job.
+      - name: Review
+        id: claude
+        continue-on-error: true
+        uses: anthropics/claude-code-action/base-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
+        env:
+          CLAUDE_WORKING_DIR: ${{ github.workspace }}/target
+          BASH_DEFAULT_TIMEOUT_MS: "600000"
+          BASH_MAX_TIMEOUT_MS: "1200000"
+        with:
+          anthropic_api_key: ${{ secrets.MODEL_API_KEY }}
+          prompt_file: ${{ runner.temp }}/prompt.md
+          claude_args: >-
+            --model claude-opus-5-5
+            --max-budget-usd 5
+            --agents ${{ runner.temp }}/agents.json
+            --add-dir ${{ runner.temp }}/context
+            --allowedTools Bash,Read,Glob,Grep,Edit,Write,Agent,Task
+            --disallowedTools WebFetch,WebSearch
+            --settings ${{ github.workspace }}/factory/.github/factory/reviewer/settings.json
+            --setting-sources project
+            --strict-mcp-config
+            --json-schema '${{ steps.prep.outputs.schema }}'
+
+      - name: Collect the output
+        if: always()
+        env:
+          ANSWER: ${{ steps.claude.outputs.structured_output }}
+          LOG: ${{ steps.claude.outputs.execution_file }}
+          CONCLUSION: ${{ steps.claude.outputs.conclusion }}
+        run: |
+          out="$RUNNER_TEMP/out"
+          mkdir -p "$out"
+          if [ -n "$ANSWER" ]; then printf '%s' "$ANSWER" > "$out/findings.json"; fi
+          if [ -n "$LOG" ] && [ -f "$LOG" ]; then
+            cp "$LOG" "$out/execution.json"
+            jq --arg conclusion "$CONCLUSION" '[.[] | select(.type == "result")] | last | {conclusion: $conclusion, subtype, is_error, total_cost_usd, duration_ms, num_turns}' "$LOG" > "$out/cost.json" || true
+            # A sandbox that can't start fails every command, which leaves the
+            # reviewers unable to build or test. Record it with the cost.
+            fails=$(grep -c 'apply-seccomp\|sandbox.*unavailable' "$LOG" || true)
+            jq --argjson n "${fails:-0}" '. + {sandbox_failures: $n}' "$out/cost.json" > "$out/cost2.json" && mv "$out/cost2.json" "$out/cost.json"
+            cat "$out/cost.json"
+          fi
+          git -C target status --porcelain > "$out/leftover.txt" || true
+
+      - name: Upload the review
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -193,6 +266,7 @@ jobs:
       actions: read
       checks: write
       contents: read
+      pull-requests: write
       statuses: write
     steps:
       - name: Checkout
@@ -229,6 +303,18 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           OUT: ${{ runner.temp }}/report
         run: bash .github/factory/copilot-report.sh
+
+      # One COMMENT review with the findings inline, after the status, so a
+      # failed post can't keep the PR from its verdict. post-review.py posts
+      # nothing when the review didn't finish.
+      - name: Post the review
+        if: ${{ !cancelled() && needs.review.result == 'success' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ needs.find.outputs.pr }}
+          REVIEW: ${{ runner.temp }}/results/review
+        run: python3 .github/factory/post-review.py --repo "$REPO" --pr "$PR" --dir "$REVIEW"
 
       # Report writes the ledger before posting the check run, so a failed
       # post still leaves it here.

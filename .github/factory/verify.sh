@@ -134,7 +134,8 @@ tdiff() {
 # before anything builds.
 #   everything: only [A-Za-z0-9._/-] in a path; no symlink, submodule or type
 #     change; nothing under .github/ or .claude/, and no AGENTS.md, CLAUDE.md,
-#     .gitattributes, .gitignore or .golangci.* at any depth
+#     GEMINI.md, REVIEW.md, .gitattributes, .gitignore or .golangci.* at any
+#     depth, in any letter case
 #   type:test:   *_test.go, testdata/**
 #   type:bugfix and type:deps: *.go, testdata/**, patches/v*_PATCHES.md,
 #     patches/UPSTREAM_DIFFERENCES.md, package/input/*.yaml, go.sum, and
@@ -190,7 +191,12 @@ while IFS= read -r -d '' meta && IFS= read -r -d '' path; do
   case "$status $old_mode $new_mode" in
     T* | *" 120000"* | *" 160000"*) not_done "symlink, submodule or type change: ${path}"; continue ;;
   esac
-  if [[ /$path =~ /(\.github|\.claude)/ || /$path =~ /(AGENTS\.md|CLAUDE\.md|\.gitattributes|\.gitignore|\.golangci\.[^/]*)$ ]]; then
+  # Agents read instruction files like AGENTS.md, CLAUDE.md, GEMINI.md and
+  # REVIEW.md from whatever checkout they run in, and our reviewer runs in
+  # the PR's, so a PR must not touch any of them, at any depth or in any
+  # letter case.
+  lower=${path,,}
+  if [[ /$lower =~ /(\.github|\.claude)/ || /$lower =~ /(agents\.md|claude\.md|gemini\.md|review\.md|\.gitattributes|\.gitignore|\.golangci\.[^/]*)$ ]]; then
     not_done "path the agent may not touch: ${path}"
     continue
   fi

@@ -2,7 +2,8 @@
 # copilot-report.sh: posts the verdict as the commit status "Copilot checks"
 # on the Copilot PR's head commit, which the factory branch's ruleset
 # requires, and verify's checks, the review's findings and a ledger as the
-# check run "Copilot ledger". Runs no PR code.
+# check run "Copilot ledger". Runs no PR code. post-review.py posts the
+# findings on the PR itself.
 #
 # The required result is a commit status because a check run made with the
 # workflow token lands in whichever Actions check suite is on the commit
@@ -11,7 +12,8 @@
 #
 # Env: GH_TOKEN, REPO, PR, ISSUE, HEAD_SHA, HEAD_REF, VERDICT (verdict.json,
 # missing when verify didn't finish), REVIEW (the review's output dir, missing
-# when it didn't run), RUN_URL, OUT.
+# when it didn't run; findings.json only when the reviewer gave its answer),
+# RUN_URL, OUT.
 set -euo pipefail
 
 mkdir -p "$OUT"
@@ -21,9 +23,18 @@ verdict='{"pass": false, "reasons": ["verify didn'"'"'t finish"], "checks": {}}'
 [ -f "${VERDICT:-}" ] && verdict=$(jq -c 'del(.output)' "$VERDICT")
 review='null'
 findings='[]'
-if [ -f "${REVIEW:-}/result.json" ]; then
-  review=$(jq -c '{finished, model, num_turns, total_cost_usd, duration_ms}' "$REVIEW/result.json")
-  [ -f "$REVIEW/findings.json" ] && findings=$(jq -c .findings "$REVIEW/findings.json")
+if [ -f "${REVIEW:-}/meta.json" ]; then
+  # The answer comes from a run that read PR code, so a findings.json that
+  # isn't the shape we asked for counts as a review that didn't finish.
+  finished=false
+  if [ -f "$REVIEW/findings.json" ] && f=$(jq -ce '.findings | arrays' "$REVIEW/findings.json" 2> /dev/null); then
+    finished=true
+    findings=$f
+  fi
+  cost='{}'
+  [ -f "$REVIEW/cost.json" ] && cost=$(jq -c . "$REVIEW/cost.json" 2> /dev/null || echo '{}')
+  review=$(jq -cn --argjson finished "$finished" --argjson c "$cost" \
+    '{finished: $finished, model: "claude-opus-5-5"} + ($c | {conclusion, num_turns, total_cost_usd, duration_ms, sandbox_failures})')
 fi
 jq -n --arg pr "$PR" --arg issue "$ISSUE" --arg sha "$HEAD_SHA" --arg run "$RUN_URL" \
   --argjson verify "$verdict" --argjson review "$review" --argjson findings "$findings" '
@@ -82,8 +93,8 @@ jq -n --arg sha "$HEAD_SHA" --arg c "$conclusion" --arg title "$title" --slurpfi
        "**verify:** " + ([$l.verify.checks | to_entries[] | "\(.key) \(.value)"] | join(", ")),
        ($l.verify.reasons[] | "- not done: \(.)"),
        "",
-       "**review:** " + (if $l.review == null then "didn'"'"'t run" else "finished=\($l.review.finished)" end),
-       ($f[] | "- \(.severity) `\(.file):\(.line)`: \(.question)")
+       "**review:** " + (if $l.review == null then "didn'"'"'t run" else "finished=\($l.review.finished), cost $\($l.review.total_cost_usd), sandbox_failures=\($l.review.sandbox_failures)" end),
+       ($f[] | "- \(.severity) `\(.path):\(.line)`: \(.body | tostring | .[0:200])")
      ] | join("\n")),
      text: ("Ledger:\n\n```json\n" + ($l | tostring) + "\n```")}}' > check-run.json
 gh api -X POST "repos/${REPO}/check-runs" --input check-run.json --jq '"check run: \(.html_url)"'

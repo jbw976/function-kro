@@ -49,11 +49,14 @@ git -C target diff "$BASE_SHA" "$HEAD_SHA" > "$ctx/diff.patch"
 cp "$reviewer/posting-bar.md" "$reviewer/calibration.md" "$ctx/"
 
 # Commands the reviewer runs, PR test code included, may not write the PR
-# checkout at all, or they could plant a nested CLAUDE.md that Claude Code
-# then loads as instructions, or chmod target/. Claude Code's own Write and
-# Edit tools still can, for scratch tests. The sandbox only honors an
-# absolute path here ("." does nothing), so it's filled in per run.
-jq --arg pr "$PWD/target" '.sandbox.filesystem.denyWrite = [$pr]' "$reviewer/settings.json" > "$RUNNER_TEMP/settings.json"
+# checkout, or they could plant a nested CLAUDE.md that Claude Code then
+# loads as instructions, or chmod target/. Nor the context dir: --add-dir
+# makes it writable, and it holds the rules, posting bar and diff the
+# reviewers read. Scratch work goes in a copy of the tree under /tmp. The
+# sandbox only honors absolute paths here ("." does nothing), so they're
+# filled in per run.
+jq --arg pr "$PWD/target" --arg ctx "$ctx" '.sandbox.filesystem.denyWrite = [$pr, $ctx]' \
+  "$reviewer/settings.json" > "$RUNNER_TEMP/settings.json"
 
 sed "s#CONTEXT_DIR#$ctx#g" "$reviewer/prompt.md" > "$RUNNER_TEMP/prompt.md"
 jq -n \

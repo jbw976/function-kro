@@ -221,6 +221,12 @@ jobs:
 
       # An unfinished review leaves no findings.json, and report then fails
       # "Copilot checks", so this step may fail without failing the job.
+      #
+      # Accepted risk for the trial (D21): Claude Code's own Write and Edit
+      # tools run outside the sandbox, so a model steered by PR text could
+      # write the runner's files, such as $GITHUB_ENV. Inputs come from
+      # maintainer-approved issues and the review is only advice; the Flood
+      # phase revisits this.
       - name: Review
         id: reviewer
         continue-on-error: true
@@ -274,7 +280,8 @@ jobs:
             jq --arg conclusion "$CONCLUSION" '[.[] | select(.type == "result")] | last | {conclusion: $conclusion, subtype, is_error, total_cost_usd, duration_ms, num_turns}' "$LOG" > "$out/cost.json" || true
             # A sandbox that can't start fails every command, which leaves the
             # reviewers unable to build or test. Record it with the cost. If
-            # the count fails, sandbox_failures stays out and the status is red.
+            # the count fails, bash -e ends this step there, the job fails,
+            # and report turns the status red.
             fails=$(jq -f factory/.github/factory/sandbox-failures.jq "$LOG")
             jq --argjson n "$fails" '. + {sandbox_failures: $n}' "$out/cost.json" > "$out/cost2.json" && mv "$out/cost2.json" "$out/cost.json"
             cat "$out/cost.json"

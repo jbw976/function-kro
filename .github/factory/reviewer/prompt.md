@@ -50,4 +50,4 @@ Your final answer is the structured output:
 
 An empty `findings` list is a fine result.
 
-Leave the working tree as you found it: remove any scratch file you or a reviewer added.
+Leave the working tree as you found it: do any scratch work in your own copy of the tree under /tmp, as the reviewers do in theirs, never in the checkout.

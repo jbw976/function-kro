@@ -1,0 +1,116 @@
+name: Factory VM self-test
+
+# Runs the reviewer's VM the way the review job in copilot-checks.yml does,
+# with a canary key and a stub model endpoint on the runner in place of the
+# real ones. From inside the VM, selftest/probe.sh shows what the VM can't
+# reach or change; from outside, check.sh shows the stub received the key
+# Caddy adds. It never sees MODEL_API_KEY.
+on:
+  push:
+    branches: [factory]
+    paths:
+      - .github/factory/vm/**
+      - .github/factory/selftest/**
+      - .github/factory/vm-job.sh
+      - .github/factory/vm-run.sh
+      - .github/factory/proxy.sh
+      - .github/factory/model-guard.py
+      - .github/factory/take-out.sh
+      - .github/workflows/factory-vm-selftest.yml
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  selftest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      # As in copilot-checks.yml.
+      REVIEW_MODEL: claude-opus-5-5
+      MAX_TOKENS: "128000"
+      # Small, so the probes can reach it after the CLI is done.
+      MAX_REQUESTS: "60"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Read the Go and lint versions
+        id: versions
+        run: bash .github/factory/versions.sh .github/workflows/ci.yml >> "$GITHUB_OUTPUT"
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: ${{ steps.versions.outputs.go }}
+          cache: false
+
+      - name: Install golangci-lint
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
+        with:
+          version: ${{ steps.versions.outputs.lint }}
+          install-only: true
+          skip-cache: true
+
+      - name: Hand Go to the VM
+        env:
+          SRC: ${{ github.workspace }}
+          JOB: ${{ runner.temp }}/job
+          ROLE: selftest
+          MODEL: ${{ env.REVIEW_MODEL }}
+          TIMEOUT_MINUTES: "15"
+        run: bash .github/factory/vm-job.sh
+
+      - name: Prepare the self-test
+        env:
+          JOB: ${{ runner.temp }}/job
+          FACTORY: ${{ github.workspace }}
+        run: bash .github/factory/selftest/prepare.sh
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32
+
+      # The canary stands in for MODEL_API_KEY: only Caddy and the stub get
+      # it, and the probes look for it everywhere in the VM.
+      - name: Start the stub upstream
+        run: |
+          echo "sk-ant-factory-canary-$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')" > "$RUNNER_TEMP/canary"
+          STEPS=.github/factory/selftest/steps.json RECORD="$RUNNER_TEMP/record.jsonl" CANARY="$(cat "$RUNNER_TEMP/canary")" \
+            PLANTED=FACTORY-PLANTED-HOME-MEMORY nohup python3 .github/factory/selftest/stub-upstream.py > "$RUNNER_TEMP/stub.log" 2>&1 &
+
+      - name: Start the model proxy
+        env:
+          FACTORY: ${{ github.workspace }}
+          MODEL_UPSTREAM: http://127.0.0.1:9000
+          MODEL: ${{ env.REVIEW_MODEL }}
+        run: MODEL_API_KEY=$(cat "$RUNNER_TEMP/canary") bash .github/factory/proxy.sh
+
+      - name: Run the self-test in the VM
+        env:
+          FACTORY: ${{ github.workspace }}
+          JOB: ${{ runner.temp }}/job
+          OUT: ${{ runner.temp }}/out
+          VM_TIMEOUT_MINUTES: "30"
+        run: bash .github/factory/vm-run.sh
+
+      - name: Check
+        if: always()
+        env:
+          OUT: ${{ runner.temp }}/out
+          RECORD: ${{ runner.temp }}/record.jsonl
+        run: bash .github/factory/selftest/check.sh
+
+      - name: Upload the results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: selftest
+          path: |
+            ${{ runner.temp }}/out/
+            ${{ runner.temp }}/record.jsonl
+            ${{ runner.temp }}/model-guard.log
+          if-no-files-found: ignore

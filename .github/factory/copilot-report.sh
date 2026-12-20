@@ -41,7 +41,7 @@ if [ -f "${REVIEW:-}/meta.json" ]; then
   [ -f "${POSTED:-}" ] && on_pr=$(jq -r '.on_pr == true' "$POSTED" 2> /dev/null || echo false)
   review=$(jq -cn --argjson finished "$finished" --argjson c "$cost" --argjson on_pr "$on_pr" \
     --arg model "${REVIEW_MODEL:-unknown}" --arg job "${REVIEW_RESULT:-unknown}" \
-    '{job: $job, finished: $finished, on_pr: $on_pr, model: $model} + ($c | {conclusion, num_turns, total_cost_usd, duration_ms, sandbox_failures})')
+    '{job: $job, finished: $finished, on_pr: $on_pr, model: $model} + ($c | {conclusion, num_turns, total_cost_usd, duration_ms, model_requests, check, commands})')
 fi
 jq -n --arg pr "$PR" --arg issue "$ISSUE" --arg sha "$HEAD_SHA" --arg run "$RUN_URL" \
   --argjson verify "$verdict" --argjson review "$review" --argjson findings "$findings" '
@@ -52,18 +52,15 @@ jq -n --arg pr "$PR" --arg issue "$ISSUE" --arg sha "$HEAD_SHA" --arg run "$RUN_
 # The status goes first and needs nothing but our own results, so a GitHub
 # API hiccup while reading Copilot's logs below can't leave the PR without
 # it. Passes only when verify passed and the review job succeeded with a
-# finished review, whose sandbox ran every command it was given, that is on
-# the PR and found nothing blocking. A review whose commands all failed in the
-# sandbox still answers from reading the code, so without a recorded count of
-# 0 it doesn't count. And a green status must never stand beside a PR with
-# no review on it.
+# finished review that is on the PR and found nothing blocking. A VM whose
+# tools don't work skips the review (run-job's tool check), so it never
+# finishes. And a green status must never stand beside a PR with no review on
+# it.
 conclusion=$(jq -r 'if .verify.pass and .review.job == "success" and (.review.finished // false)
-  and .review.sandbox_failures == 0 and .review.on_pr and .blocking == 0 then "success" else "failure" end' result.json)
+  and .review.on_pr and .blocking == 0 then "success" else "failure" end' result.json)
 title=$(jq -r '"verify \(if .verify.pass then "passed" else "failed" end), " + (if .review == null then "no review"
   elif .review.job != "success" then "the review job ended in \(.review.job)"
-  elif .review.finished | not then "the review didn'"'"'t finish"
-  elif .review.sandbox_failures == null then "the reviewer'"'"'s sandbox failures weren'"'"'t recorded"
-  elif .review.sandbox_failures != 0 then "the sandbox failed \(.review.sandbox_failures) of the reviewer'"'"'s commands"
+  elif .review.finished | not then "the review didn'"'"'t finish" + (if (.review.check // "pass") != "pass" then " (\(.review.check))" else "" end)
   elif .review.on_pr | not then "the review wasn'"'"'t posted on the PR"
   else "\(.blocking) blocking finding(s)" end)' result.json)
 jq -n --arg c "$conclusion" --arg url "$RUN_URL" --arg d "$title" \
@@ -110,7 +107,7 @@ jq -n --arg sha "$HEAD_SHA" --arg c "$conclusion" --arg title "$title" --slurpfi
        "**verify:** " + ([$l.verify.checks | to_entries[] | "\(.key) \(.value)"] | join(", ")),
        ($l.verify.reasons[] | "- not done: \(.)"),
        "",
-       "**review:** " + (if $l.review == null then "didn'"'"'t run" else "finished=\($l.review.finished), cost \(if $l.review.total_cost_usd == null then "unknown" else "$\($l.review.total_cost_usd)" end), sandbox_failures=\($l.review.sandbox_failures // "unknown")" end),
+       "**review:** " + (if $l.review == null then "didn'"'"'t run" else "finished=\($l.review.finished), cost \(if $l.review.total_cost_usd == null then "unknown" else "$\($l.review.total_cost_usd)" end), model requests \($l.review.model_requests // "unknown"), tool check: \($l.review.check // "unknown")" end),
        ($f[] | "- \(.severity) `\(.path):\(.line)`: \(.body | tostring | .[0:200])")
      ] | join("\n")),
      text: ("Ledger:\n\n```json\n" + ($l | tostring) + "\n```")}}' > check-run.json

@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
-# prepare-review.sh: writes the context directory, prompt and subagent
-# definitions the reviewer gets, and meta.json for the poster. Runs before the
+# prepare-review.sh: writes the reviewer's part of the VM's job directory
+# (vm/run-job.sh): the context directory, prompt, subagent definitions,
+# settings and answer schema, plus meta.json for the poster. Runs before the
 # model, from $GITHUB_WORKSPACE, with factory checked out at factory/ and the
 # PR's head commit at target/. The reviewer's files come from factory, never
 # from the PR. Ported from the review bake-off's prepare-review.sh.
 #
 # Env: GH_TOKEN (read-only), REPO, PR, BASE_SHA, HEAD_SHA, TASK (task.md from
-# find), RUNNER_TEMP, GITHUB_RUN_ID, GITHUB_OUTPUT.
+# find), JOB, RUNNER_TEMP, GITHUB_RUN_ID, GITHUB_OUTPUT.
 set -euo pipefail
 
 reviewer=factory/.github/factory/reviewer
-ctx="$RUNNER_TEMP/context"
+ctx="$JOB/context"
 out="$RUNNER_TEMP/out"
 mkdir -p "$ctx" "$out"
 
@@ -48,17 +49,12 @@ git -C target diff "$BASE_SHA" "$HEAD_SHA" > "$ctx/diff.patch"
 } > "$ctx/rules.md"
 cp "$reviewer/posting-bar.md" "$reviewer/calibration.md" "$ctx/"
 
-# Commands the reviewer runs, PR test code included, may not write the PR
-# checkout, or they could plant a nested CLAUDE.md that Claude Code then
-# loads as instructions, or chmod target/. Nor the context dir: --add-dir
-# makes it writable, and it holds the rules, posting bar and diff the
-# reviewers read. Scratch work goes in a copy of the tree under /tmp. The
-# sandbox only honors absolute paths here ("." does nothing), so they're
-# filled in per run.
-jq --arg pr "$PWD/target" --arg ctx "$ctx" '.sandbox.filesystem.denyWrite = [$pr, $ctx]' \
-  "$reviewer/settings.json" > "$RUNNER_TEMP/settings.json"
-
-sed "s#CONTEXT_DIR#$ctx#g" "$reviewer/prompt.md" > "$RUNNER_TEMP/prompt.md"
+# In the VM the context dir is at /work/job/context, and it, the checkout and
+# these files are root's while the reviewer runs as another user, so neither
+# the reviewer nor the PR code it runs can change them. Scratch work goes in a
+# copy of the tree under /tmp.
+cp "$reviewer/settings.json" "$reviewer/schema.json" "$JOB/"
+sed "s#CONTEXT_DIR#/work/job/context#g" "$reviewer/prompt.md" > "$JOB/prompt.md"
 jq -n \
   --rawfile correctness "$reviewer/agents/review-correctness.md" \
   --rawfile contract "$reviewer/agents/review-contract.md" \
@@ -67,7 +63,7 @@ jq -n \
     "review-correctness": {description: "Review a pull request for correctness bugs, verified by tracing code paths, running tests and reading dependency source.", prompt: $correctness},
     "review-contract": {description: "Review a pull request premise and whether it keeps the function contracts with Crossplane and with its users.", prompt: $contract},
     "review-craft": {description: "Review a pull request code for craft: whether each addition needs to exist, consistency with the repo, naming, tests and comments.", prompt: $craft}
-  }' > "$RUNNER_TEMP/agents.json"
+  }' > "$JOB/agents.json"
 
 jq -n --arg pr "$PR" --arg head "$HEAD_SHA" --arg base "$BASE_SHA" \
   --arg reviewer "$(git -C factory rev-parse HEAD)" --arg run "$GITHUB_RUN_ID" \
@@ -76,4 +72,3 @@ jq -n --arg pr "$PR" --arg head "$HEAD_SHA" --arg base "$BASE_SHA" \
 # Go and golangci-lint versions from the base commit's CI, as verify uses.
 git -C target show "${BASE_SHA}:.github/workflows/ci.yml" > "$RUNNER_TEMP/base-ci.yml"
 bash factory/.github/factory/versions.sh "$RUNNER_TEMP/base-ci.yml" >> "$GITHUB_OUTPUT"
-echo "schema=$(jq -c . "$reviewer/schema.json")" >> "$GITHUB_OUTPUT"

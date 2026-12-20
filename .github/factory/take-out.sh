@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# take-out.sh <out.tar> <dir>: copies the VM's results into <dir>, trusting
+# nothing about the tar. Only the names run-job writes are taken, each only
+# when the tar holds exactly one member by that name, it's a regular file (no
+# symlink, hard link or device) and it's under its size cap, and each must be
+# JSON of the right shape before anything prints or uploads it.
+set -euo pipefail
+
+tar_file=$1
+dir=$2
+raw=$(mktemp -d)
+mkdir -p "$dir"
+
+declare -A cap=([cost.json]=65536 [findings.json]=1048576 [selftest.json]=1048576)
+declare -A shape=([cost.json]='type == "object"' [findings.json]='.findings | type == "array"' [selftest.json]='.probes | type == "array"')
+
+# tar -tv's first column starts with the member type: - for a regular file.
+tar -tvf "$tar_file" > "$raw.list" 2> /dev/null || true
+for f in cost.json findings.json selftest.json; do
+  lines=$(awk -v n="./$f" '$6 == n' "$raw.list")
+  [ -n "$lines" ] || continue
+  if [ "$(wc -l <<< "$lines")" != 1 ] || [ "${lines:0:1}" != - ]; then
+    echo "::warning::Dropped ${f} from the VM's output: not a single regular file."
+    continue
+  fi
+  tar -xf "$tar_file" -C "$raw" --no-same-owner --no-same-permissions "./$f"
+  p=$raw/$f
+  if [ -f "$p" ] && [ ! -L "$p" ] && [ "$(stat -c %h "$p")" = 1 ] && [ "$(stat -c %s "$p")" -le "${cap[$f]}" ] \
+    && jq -e "${shape[$f]}" "$p" > /dev/null 2>&1; then
+    cp "$p" "$dir/$f"
+  else
+    echo "::warning::Dropped ${f} from the VM's output: not a plain JSON file of the right shape under ${cap[$f]} bytes."
+  fi
+done
+rm -rf "$raw" "$raw.list"
+ls -l "$dir"

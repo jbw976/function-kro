@@ -2,34 +2,5 @@
   "permissions": {
     "allow": ["Edit(./**)", "Write(./**)"],
     "deny": ["Read(//proc/**)", "WebFetch", "WebSearch"]
-  },
-  "sandbox": {
-    "enabled": true,
-    "failIfUnavailable": true,
-    "allowUnsandboxedCommands": false,
-    "filesystem": {
-      "allowWrite": ["~/go/pkg", "~/.cache", "/tmp"]
-    },
-    "credentials": {
-      "envVars": [
-        { "name": "ACTIONS_ID_TOKEN_REQUEST_TOKEN", "mode": "deny" },
-        { "name": "ACTIONS_ID_TOKEN_REQUEST_URL", "mode": "deny" },
-        { "name": "ACTIONS_RUNTIME_TOKEN", "mode": "deny" },
-        { "name": "ACTIONS_RESULTS_URL", "mode": "deny" },
-        { "name": "ANTHROPIC_API_KEY", "mode": "deny" },
-        { "name": "ANTHROPIC_AUTH_TOKEN", "mode": "deny" },
-        { "name": "CLAUDE_CODE_OAUTH_TOKEN", "mode": "deny" },
-        { "name": "GITHUB_TOKEN", "mode": "deny" },
-        { "name": "GH_TOKEN", "mode": "deny" }
-      ]
-    },
-    "network": {
-      "strictAllowlist": true,
-      "allowedDomains": [
-        "proxy.golang.org",
-        "sum.golang.org",
-        "storage.googleapis.com"
-      ]
-    }
   }
 }

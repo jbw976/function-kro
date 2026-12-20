@@ -64,9 +64,9 @@ def unmark(text):
 
 
 def unfinished(d):
-    """Why copilot-report.sh calls this review unfinished or its sandbox failed,
-    or None when the review counts. The two must agree, or the PR would show a
-    review for a run its status says didn't count."""
+    """Why copilot-report.sh calls this review unfinished, or None when the
+    review counts. The two must agree, or the PR would show a review for a run
+    its status says didn't count."""
     try:
         answer = json.loads((d / "findings.json").read_text())
     except FileNotFoundError:
@@ -75,13 +75,6 @@ def unfinished(d):
         return "findings.json isn't JSON"
     if not isinstance(answer, dict) or not isinstance(answer.get("findings"), list):
         return "findings.json has no findings list"
-    try:
-        failures = json.loads((d / "cost.json").read_text()).get("sandbox_failures")
-    except (OSError, ValueError, AttributeError):
-        failures = None
-    # jq's == 0 is false for false; Python's isn't.
-    if failures != 0 or isinstance(failures, bool):
-        return f"sandbox_failures is {failures}, not 0"
     return None
 
 
@@ -156,7 +149,10 @@ def main():
     why = unfinished(d)
     if why:
         return outcome(False, "not posted", f"the review doesn't count ({why})")
-    cost = json.loads((d / "cost.json").read_text())
+    try:
+        cost = json.loads((d / "cost.json").read_text())
+    except (OSError, ValueError):
+        cost = {}
     answer = json.loads((d / "findings.json").read_text())
     blocking = sum(1 for f in answer["findings"] if isinstance(f, dict) and f.get("severity") == "blocking")
     # A rerun of the same head from the same reviewer commit that reaches the

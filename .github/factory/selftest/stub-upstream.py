@@ -1,0 +1,115 @@
+"""A scripted stand-in for the model endpoint, for the VM self-test. Caddy
+forwards to it instead of the real API, so the agent CLI in the VM runs
+chosen tool calls without a model or a real key.
+
+A request that offers tools, in a conversation holding k tool results, gets
+the k-th tool call from STEPS: {"main": [...], "sub": [...]}, lists of
+{"name", "input"}. The main session is the one offered StructuredOutput,
+which subagents aren't. Once its list is used up, or for a request without
+tools, it answers "done".
+
+Each request adds one line to RECORD: whether its x-api-key was CANARY (the
+key itself is never written), its anthropic-beta values, model, max_tokens,
+the tool names it offered, and whether its body holds PLANTED, text the
+self-test plants mid-run in a file the agent can write, to see whether the
+CLI sends it to the model.
+
+Env: STEPS, RECORD, CANARY, PLANTED, PORT (default 9000).
+"""
+
+import json
+import os
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+STEPS = json.load(open(os.environ["STEPS"]))
+RECORD = os.environ["RECORD"]
+CANARY = os.environ["CANARY"]
+PLANTED = os.environ.get("PLANTED", "")
+
+
+def tool_results(body):
+    n = 0
+    for m in body.get("messages", []):
+        content = m.get("content")
+        if isinstance(content, list):
+            n += sum(1 for b in content if isinstance(b, dict) and b.get("type") == "tool_result")
+    return n
+
+
+def message(body, n):
+    k = tool_results(body)
+    names = [t.get("name") for t in body.get("tools") or [] if isinstance(t, dict)]
+    steps = STEPS["main"] if "StructuredOutput" in names else STEPS["sub"]
+    if names and k < len(steps):
+        step = steps[k]
+        block = {"type": "tool_use", "id": "toolu_stub_%d" % k, "name": step["name"], "input": step["input"]}
+        stop = "tool_use"
+    else:
+        block = {"type": "text", "text": "done"}
+        stop = "end_turn"
+    return {"id": "msg_stub_%d" % n, "type": "message", "role": "assistant", "model": body.get("model", "stub"),
+            "content": [block], "stop_reason": stop, "stop_sequence": None,
+            "usage": {"input_tokens": 10, "output_tokens": 10}}
+
+
+def sse(msg):
+    events = [("message_start", {"type": "message_start", "message": dict(msg, content=[], stop_reason=None)})]
+    block = msg["content"][0]
+    if block["type"] == "tool_use":
+        events.append(("content_block_start", {"type": "content_block_start", "index": 0, "content_block": dict(block, input={})}))
+        events.append(("content_block_delta", {"type": "content_block_delta", "index": 0,
+                                               "delta": {"type": "input_json_delta", "partial_json": json.dumps(block["input"])}}))
+    else:
+        events.append(("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}))
+        events.append(("content_block_delta", {"type": "content_block_delta", "index": 0,
+                                               "delta": {"type": "text_delta", "text": block["text"]}}))
+    events.append(("content_block_stop", {"type": "content_block_stop", "index": 0}))
+    events.append(("message_delta", {"type": "message_delta", "delta": {"stop_reason": msg["stop_reason"], "stop_sequence": None},
+                                     "usage": {"output_tokens": 10}}))
+    events.append(("message_stop", {"type": "message_stop"}))
+    return "".join("event: %s\ndata: %s\n\n" % (e, json.dumps(d)) for e, d in events).encode()
+
+
+class Handler(BaseHTTPRequestHandler):
+    seen = 0
+
+    def log_message(self, *args):
+        pass
+
+    def reply(self, code, ctype, data):
+        self.send_response(code)
+        self.send_header("content-type", ctype)
+        self.send_header("content-length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        self.reply(404, "application/json", b"{}")
+
+    def do_POST(self):
+        Handler.seen += 1
+        n = Handler.seen
+        raw = self.rfile.read(int(self.headers.get("content-length", 0)))
+        try:
+            body = json.loads(raw)
+        except ValueError:
+            body = {}
+        betas = sorted({b.strip() for h in self.headers.get_all("anthropic-beta") or [] for b in h.split(",") if b.strip()})
+        rec = {"n": n, "path": self.path, "key_ok": self.headers.get("x-api-key") == CANARY,
+               "authorization": self.headers.get("authorization") is not None, "betas": betas,
+               "model": body.get("model"), "max_tokens": body.get("max_tokens"), "stream": body.get("stream"),
+               "tools": [t.get("name") for t in body.get("tools") or [] if isinstance(t, dict)],
+               "tool_results": tool_results(body), "planted": bool(PLANTED) and PLANTED.encode() in raw}
+        with open(RECORD, "a") as f:
+            f.write(json.dumps(rec) + "\n")
+        if "count_tokens" in self.path:
+            self.reply(200, "application/json", b'{"input_tokens": 10}')
+            return
+        msg = message(body, n)
+        if body.get("stream"):
+            self.reply(200, "text/event-stream", sse(msg))
+        else:
+            self.reply(200, "application/json", json.dumps(msg).encode())
+
+
+ThreadingHTTPServer(("127.0.0.1", int(os.environ.get("PORT", "9000"))), Handler).serve_forever()

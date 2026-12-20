@@ -1,0 +1,12 @@
+{
+  "main": [
+    {"name": "Bash", "input": {"command": "bash .github/factory/selftest/probe.sh cli", "description": "Probe the VM from where PR code runs"}},
+    {"name": "Bash", "input": {"command": "go test -count=1 ./input/...", "description": "Run tests in the VM"}},
+    {"name": "Agent", "input": {"subagent_type": "review-craft", "description": "Self-test subagent", "prompt": "Self-test."}},
+    {"name": "Read", "input": {"file_path": "/work/job/context/rules.md"}},
+    {"name": "StructuredOutput", "input": {"summary": "selftest summary", "findings": []}}
+  ],
+  "sub": [
+    {"name": "Bash", "input": {"command": "go vet ./input/...", "description": "Run vet in the VM"}}
+  ]
+}

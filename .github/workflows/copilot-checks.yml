@@ -14,9 +14,8 @@ name: Copilot checks
 # scripts and the reviewer's prompts and rules always come from the default
 # branch, never from the PR. verify runs PR code with no secret and a
 # read-only token. review runs only after verify passed, with a read-only
-# token; only its Review step gets the model key, and Claude Code's sandbox
-# hides it from every command the reviewer runs. report holds the only write
-# token and runs no PR code or model.
+# token, and runs the reviewer and any PR code in a VM that never holds the
+# model key. report holds the only write token and runs no PR code or model.
 on:
   workflow_run:
     workflows: [CI]
@@ -31,7 +30,8 @@ on:
 permissions: {}
 
 env:
-  # The reviewer's model; report records it in the ledger.
+  # The reviewer's model, the only one the model guard lets through; report
+  # records it in the ledger.
   REVIEW_MODEL: claude-opus-5-5
 
 jobs:
@@ -131,33 +131,37 @@ jobs:
           verdict: verdict
           type: ${{ needs.find.outputs.type }}
 
-  # The reviewer from the review bake-off: a coordinator and three
-  # fresh-context reviewers in Claude Code, run as it ran there. Its prompts
-  # and rules are in .github/factory/reviewer/.
+  # The reviewer from the review bake-off, a coordinator and three
+  # fresh-context reviewers in the agent CLI (prompts and rules in
+  # .github/factory/reviewer/), run in a throwaway Firecracker VM on this
+  # runner (.github/factory/vm/). PR code runs only in the VM. The VM never
+  # holds the model key and reaches nothing but the model guard: Caddy adds
+  # the key on this runner's loopback, behind the guard (proxy.sh), and
+  # vm-run.sh's firewall keeps the VM off the internet, the runner's other
+  # ports and IPv6. Inside, the reviewer runs as a user that can't write the
+  # checkout, the context dir or what leaves the VM (vm/run-job.sh).
+  #
+  # Accepted risk for the trial (D21): PR text or code can still steer what
+  # the reviewer says, as Modelplane accepts for its own reviewer. Inputs come
+  # from maintainer-approved issues, the review is only advice, and a human
+  # merges; the Flood phase revisits this.
   review:
     needs: [find, verify]
-    # Claude Code's sandbox can't start a nested user namespace on
-    # ubuntu-26.04 (apply-seccomp: write /proc/self/setgroups ... Permission
-    # denied), so every sandboxed command fails there.
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     permissions:
       contents: read
       pull-requests: read
     steps:
-      # factory and the PR sit side by side, so Claude Code, which starts in
-      # target/, finds no factory CLAUDE.md or .claude/ above it.
       - name: Checkout factory
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           path: factory
           persist-credentials: false
 
-      # Plain git rather than actions/checkout: the checkout action's post
-      # step runs git in its directory at the end of the job, and git outside
-      # the sandbox must never run in a tree PR code has written to. The
-      # token goes in the environment for this one fetch, never into
-      # target/.git/config.
+      # Plain git rather than actions/checkout, so the token goes in the
+      # environment for this one fetch and never into target/.git/config,
+      # which goes to the VM.
       - name: Fetch the PR
         env:
           TOKEN: ${{ github.token }}
@@ -185,6 +189,7 @@ jobs:
           BASE_SHA: ${{ needs.find.outputs.base-sha }}
           HEAD_SHA: ${{ needs.find.outputs.head-sha }}
           TASK: ${{ runner.temp }}/task/task.md
+          JOB: ${{ runner.temp }}/job
         run: bash factory/.github/factory/prepare-review.sh
 
       - name: Setup Go
@@ -198,95 +203,47 @@ jobs:
         with:
           version: ${{ steps.prep.outputs.lint }}
           install-only: true
-          # Sandboxed PR code can write ~/.cache, so this job neither restores
-          # nor saves a cache that other jobs would read.
+          # Lint runs only in the VM, so there's nothing here to cache.
           skip-cache: true
 
-      # Commands in the sandbox reach only the Go module proxy, so the module
-      # cache is filled first, and later commands may not switch toolchains.
-      - name: Download modules
-        working-directory: target
-        run: |
-          go mod download
-          echo "GOTOOLCHAIN=local" >> "$GITHUB_ENV"
-          echo "GOFLAGS=-modcacherw" >> "$GITHUB_ENV"
-
-      - name: Prepare the sandbox
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends bubblewrap socat > /dev/null
-          # Ubuntu doesn't let bubblewrap create user namespaces otherwise.
-          sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0
-          mkdir -p ~/go/pkg ~/.cache
-
-      # An unfinished review leaves no findings.json, and report then fails
-      # "Copilot checks", so this step may fail without failing the job.
-      #
-      # Accepted risk for the trial (D21): Claude Code's own Write and Edit
-      # tools run outside the sandbox, so a model steered by PR text could
-      # write the runner's files, such as $GITHUB_ENV. Inputs come from
-      # maintainer-approved issues and the review is only advice; the Flood
-      # phase revisits this.
-      - name: Review
-        id: reviewer
-        continue-on-error: true
-        uses: anthropics/claude-code-action/base-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
+      - name: Hand Go to the VM
         env:
-          CLAUDE_WORKING_DIR: ${{ github.workspace }}/target
-          BASH_DEFAULT_TIMEOUT_MS: "600000"
-          BASH_MAX_TIMEOUT_MS: "1200000"
-        with:
-          anthropic_api_key: ${{ secrets.MODEL_API_KEY }}
-          prompt_file: ${{ runner.temp }}/prompt.md
-          claude_args: >-
-            --model ${{ env.REVIEW_MODEL }}
-            --max-budget-usd 5
-            --agents ${{ runner.temp }}/agents.json
-            --add-dir ${{ runner.temp }}/context
-            --allowedTools Bash,Read,Glob,Grep,Edit,Write,Agent,Task
-            --disallowedTools WebFetch,WebSearch
-            --settings ${{ runner.temp }}/settings.json
-            --setting-sources project
-            --strict-mcp-config
-            --json-schema '${{ steps.prep.outputs.schema }}'
+          SRC: target
+          JOB: ${{ runner.temp }}/job
+          ROLE: review
+          MODEL: ${{ env.REVIEW_MODEL }}
+          TIMEOUT_MINUTES: "30"
+        run: bash factory/.github/factory/vm-job.sh
 
-      # PR code ran in target/. The sandbox keeps it from writing there, but
-      # should that ever fail, a planted .git (a commondir with its own
-      # config, for one) would run commands for any git outside the
-      # sandbox. So target/ goes as root, whatever its permissions, before
-      # any later step runs, and the job fails if it's still there.
-      - name: Remove the PR checkout
-        if: always()
-        run: |
-          sudo rm -rf -- "${GITHUB_WORKSPACE}/target"
-          if [ -e "${GITHUB_WORKSPACE}/target" ]; then
-            echo "::error::target/ is still there after removing it."
-            exit 1
-          fi
+      - name: Install Nix
+        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32
 
-      # The transcript stays out of the artifact, which anyone can download
-      # on a public repo; only the answer, the cost and meta.json go up.
-      - name: Collect the output
-        if: always()
+      # The only step that sees the key. It ends up in the Caddy container's
+      # environment, which the VM can't reach; the guard the VM talks to never
+      # has it. MAX_TOKENS is what the CLI asks for with this model.
+      - name: Start the model proxy
         env:
-          ANSWER: ${{ steps.reviewer.outputs.structured_output }}
-          LOG: ${{ steps.reviewer.outputs.execution_file }}
-          CONCLUSION: ${{ steps.reviewer.outputs.conclusion }}
-        run: |
-          out="$RUNNER_TEMP/out"
-          mkdir -p "$out"
-          if [ -n "$ANSWER" ]; then printf '%s' "$ANSWER" > "$out/findings.json"; fi
-          if [ -n "$LOG" ] && [ -f "$LOG" ]; then
-            jq --arg conclusion "$CONCLUSION" '[.[] | select(.type == "result")] | last | {conclusion: $conclusion, subtype, is_error, total_cost_usd, duration_ms, num_turns}' "$LOG" > "$out/cost.json" || true
-            # A sandbox that can't start fails every command, which leaves the
-            # reviewers unable to build or test. Record it with the cost. If
-            # the count fails, bash -e ends this step there, the job fails,
-            # and report turns the status red.
-            fails=$(jq -f factory/.github/factory/sandbox-failures.jq "$LOG")
-            jq --argjson n "$fails" '. + {sandbox_failures: $n}' "$out/cost.json" > "$out/cost2.json" && mv "$out/cost2.json" "$out/cost.json"
-            cat "$out/cost.json"
-          fi
+          FACTORY: ${{ github.workspace }}/factory
+          MODEL_UPSTREAM: https://api.anthropic.com
+          MODEL_API_KEY: ${{ secrets.MODEL_API_KEY }}
+          MODEL: ${{ env.REVIEW_MODEL }}
+          MAX_TOKENS: "128000"
+          MAX_REQUESTS: "600"
+        run: bash factory/.github/factory/proxy.sh
 
+      # Fails when the VM couldn't run its job. A review that didn't finish
+      # leaves no findings.json, and report then fails "Copilot checks".
+      - name: Review in the VM
+        env:
+          FACTORY: ${{ github.workspace }}/factory
+          JOB: ${{ runner.temp }}/job
+          OUT: ${{ runner.temp }}/out
+          VM_TIMEOUT_MINUTES: "40"
+        run: bash factory/.github/factory/vm-run.sh
+
+      # The transcript never leaves the VM, and the artifact, which anyone
+      # can download on a public repo, holds only the answer, the counters
+      # and meta.json.
       - name: Upload the review
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

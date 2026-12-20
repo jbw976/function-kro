@@ -91,7 +91,10 @@
                 runtimeEnv = {
                   AGENT_CLI = lib.getExe agentCli;
                   AGENT_PATH = lib.makeBinPath agentTools;
-                  COMMANDS_JQ = ./commands.jq;
+                  # Its own store path, so it's in the VM's closure; a path
+                  # into the flake's source would point at a copy of the whole
+                  # repo the VM doesn't have.
+                  COMMANDS_JQ = pkgs.writeText "commands.jq" (builtins.readFile ./commands.jq);
                 };
                 text = builtins.readFile ./run-job.sh;
               };

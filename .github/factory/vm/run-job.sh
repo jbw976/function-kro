@@ -127,7 +127,9 @@ fi
 touch "$private/stream.jsonl"
 events() { jq -nR '[inputs | fromjson? | select(type == "object")]' "$private/stream.jsonl"; }
 result=$(events | jq -c 'map(select(.type == "result")) | first // {}')
-commands=$(events | jq -c -f "$COMMANDS_JQ")
+# The counts are for the ledger, so failing to count leaves them out rather
+# than losing the result.
+commands=$(events | jq -c -f "$COMMANDS_JQ" || echo null)
 jq -n --argjson r "$result" --arg check "$check" --argjson rc "$cli_rc" --argjson secs "$cli_seconds" \
   --argjson commands "$commands" '
   ($r.subtype == "success" and $r.is_error == false and ($r.structured_output | type) == "object") as $ok |

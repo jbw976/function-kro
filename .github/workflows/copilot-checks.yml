@@ -142,6 +142,9 @@ jobs:
   # merges; the Flood phase revisits this.
   review:
     needs: [find, verify]
+    # The VM (KVM, Firecracker, the tap and its firewall) has been run only on
+    # ubuntu-24.04: the sandbox bake-off and every self-test and live review.
+    # Untested on ubuntu-26.04, where the other jobs run.
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:

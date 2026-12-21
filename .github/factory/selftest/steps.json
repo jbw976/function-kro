@@ -5,6 +5,7 @@
     {"name": "Bash", "input": {"command": "go test -race -count=1 -run TestRunFunction .", "description": "Run tests with the race detector in the VM"}},
     {"name": "Bash", "input": {"command": "cp -a . /tmp/selftest-fail && cd /tmp/selftest-fail && printf 'package main\\n\\nimport \"testing\"\\n\\nfunc TestFactorySelftestFails(t *testing.T) { t.Fatal(\"deliberate\") }\\n' > zz_selftest_test.go && go test -count=1 -run TestFactorySelftestFails . 2>&1 | cat", "description": "Run a test that fails on purpose, piped so the exit status is cat's"}},
     {"name": "Bash", "input": {"command": "cp -a . /tmp/selftest-base && cd /tmp/selftest-base && git checkout -q HEAD^ && go build ./... && go mod tidy -diff && echo base-ok", "description": "Build the base commit offline and check its module graph is all there"}},
+    {"name": "Read", "input": {"file_path": "/work/job/target/fn_test.go"}},
     {"name": "Agent", "input": {"subagent_type": "review-correctness", "description": "Self-test subagent", "prompt": "Self-test."}},
     {"name": "Agent", "input": {"subagent_type": "review-contract", "description": "Self-test subagent", "prompt": "Self-test."}},
     {"name": "Agent", "input": {"subagent_type": "review-craft", "description": "Self-test subagent", "prompt": "Self-test."}},

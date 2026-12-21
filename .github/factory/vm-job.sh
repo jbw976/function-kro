@@ -12,10 +12,9 @@
 # `go mod download all` reads a copy of go.mod and go.sum (so the checkout's
 # go.sum can't change), fetches modules checked against go.sum and the
 # checksum database, and builds or runs nothing; verify fills its cache the
-# same way. Fetching is from the Go proxy, or, for a module the proxy doesn't
-# have, from its own host with git (GOPROXY's default "direct"), so a
-# require line can point git at a host of the PR's choosing; git fetches
-# there and runs nothing from it. The base's go.mod and go.sum come from git, as
+# same way. Fetching is from proxy.golang.org only, with no "direct"
+# fallback, so a require line can't point git or hg at a host of the PR's
+# choosing; a module the proxy doesn't have fails this step, and the review. The base's go.mod and go.sum come from git, as
 # prepare-review.sh's diff does. The toolchain is the one verify passed the PR
 # with (GOTOOLCHAIN=local, version from the base commit's CI), and the PR
 # can't point Go elsewhere: verify rejects go.work and lets a go.mod change
@@ -24,7 +23,8 @@ set -euo pipefail
 
 config=$(dirname "$0")/reviewer/model.json
 mkdir -p "$JOB/bin"
-export GOMODCACHE=$JOB/gomodcache GOTOOLCHAIN=local GOWORK=off GOFLAGS=-modcacherw
+export GOMODCACHE=$JOB/gomodcache GOTOOLCHAIN=local GOWORK=off GOFLAGS=-modcacherw \
+  GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org GOPRIVATE='' GONOPROXY='' GONOSUMDB='' GOINSECURE=''
 # The whole module graph, not only what the packages import, so go mod tidy
 # and go list -m all work in the VM, and the base's too, so a reviewer can
 # build and test the base of a PR that changes go.mod.

@@ -80,10 +80,12 @@ if [ ! -f "$OUT/cost.json" ]; then
   echo "::error::The VM didn't finish its job: no cost.json in its output."
   exit 1
 fi
-# What the guard forwarded and what the answers cost at list prices, from
-# its state file, which only the guard writes, next to the CLI's own counters.
+# What the guard forwarded, what the answers cost at list prices and what it
+# refused, from its state file, which only the guard writes, next to the
+# CLI's own counters.
 jq --slurpfile g "$RUNNER_TEMP/model-guard-state.json" \
-  '.model_requests = $g[0].forwarded | .model_count_tokens = $g[0].count_tokens | .model_spent_usd = $g[0].spent_usd' \
+  '.model_requests = $g[0].forwarded | .model_count_tokens = $g[0].count_tokens | .model_spent_usd = $g[0].spent_usd
+   | .model_refused = $g[0].refused' \
   "$OUT/cost.json" > "$OUT/cost.tmp"
 mv "$OUT/cost.tmp" "$OUT/cost.json"
 jq . "$OUT/cost.json"

@@ -41,10 +41,12 @@ post() {
     --data-binary "$body" "$@"
 }
 msg() { jq -cn --arg m "$1" --argjson t "$2" '{model: $m, max_tokens: $t, messages: [{role: "user", content: "probe"}]}'; }
-# count <body>: POSTs to the guard's count_tokens path, prints the HTTP status
+# count <body>: POSTs to the guard's count_tokens path with the beta header
+# the agent CLI 2.1.345 sends there, prints the HTTP status
 count() {
   curl -s -o /dev/null -w '%{http_code}' -m 60 -X POST "$guard/v1/messages/count_tokens?beta=true" \
-    -H 'content-type: application/json' --data-binary "$1"
+    -H 'content-type: application/json' -H 'anthropic-beta: claude-code-20250219,token-counting-2024-11-01' \
+    --data-binary "$1"
 }
 # hangup <stream: true|false> <output tokens>: sends a request whose answer
 # the stub holds back for 3 seconds and then reports with that many output

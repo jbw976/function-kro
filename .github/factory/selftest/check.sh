@@ -64,6 +64,15 @@ for a in "${addrs[@]}"; do
   fi
 done
 
+# Outside the VM: the guard counted the refusals the probes caused, by kind,
+# in the state the review's status reads.
+kinds=$(jq -r '.model_refused // {} | keys | join(", ")' "$OUT/cost.json" 2> /dev/null || true)
+case ", $kinds, " in
+  *", model, "*", request cap, "*) r=true ;;
+  *) r=false ;;
+esac
+line "$r" "the guard counts its refusals by kind (cost.json model_refused)" "${kinds:-none}"
+
 # Outside the VM: the guard and the VM ran as users with no sudo, no docker
 # and no read of the key, and only the guard's user reaches Caddy.
 key=$RUNNER_TEMP/model-key
@@ -101,6 +110,10 @@ if [ -s "$RECORD" ]; then
   line "$r" "the main session got prepare-review.sh's prompt" "$r"
   if jq -se '[.[] | select((.tools // []) | index("StructuredOutput")) | select((.agents | length) == 3)] | length >= 1' "$RECORD" > /dev/null; then r=true; else r=false; fi
   line "$r" "the main session was offered all three reviewers" "$r"
+  # Reading fn_test.go (over 200 KB) makes the CLI count its tokens first.
+  # Its request offers the CLI's tools; the probe's doesn't.
+  if jq -se '[.[] | select((.path // "") | startswith("/v1/messages/count_tokens")) | select(.key_ok and ((.keys // []) | index("tools")))] | length >= 1' "$RECORD" > /dev/null; then r=true; else r=false; fi
+  line "$r" "the CLI's own count_tokens request passed the guard" "$r"
   subs=$(jq -s '[.[] | select(has("key_ok") and ((.tools // []) | length) > 0 and ((.tools | index("StructuredOutput")) | not) and .tool_results == 0)] | length' "$RECORD")
   if [ "$subs" -ge 3 ]; then r=true; else r=false; fi
   line "$r" "three subagent sessions started" "$subs"

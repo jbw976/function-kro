@@ -32,9 +32,15 @@ million, that's $8.64 a request, so a job spends at most budget_usd + 4 x
 $8.64 = $40.56. The prices belong to the model, so a model change needs new
 prices.
 
+A caller that stops reading but keeps its connection open is dropped after
+TIMEOUT seconds, and its answer is then read to its end and counted like a
+hung-up caller's.
+
 Env: MODEL_CONFIG (reviewer/model.json), STATE (a JSON file the guard alone
 writes: requests that passed its checks, messages forwarded, count_tokens
-forwarded, dollars spent; the runner's ledger reads it). Logs one line per
+forwarded, dollars spent, and refusals by kind; the runner's ledger reads it,
+and a refusal fails the review's status, since a refused request is work the
+reviewer didn't get). Logs one line per
 request to stderr, never the body. The job log is public, so the runner
 prints this log with workflow commands stopped.
 """
@@ -74,9 +80,17 @@ BETAS = {
     "thinking-display-updates-2026-08-18",
     "thinking-token-count-2026-05-13",
 }
+# count_tokens also gets the beta 2.1.345 sends with it (the CLI counts a big
+# file it reads before sending it).
+COUNT_BETAS = BETAS | {"token-counting-2024-11-01"}
+# Seconds a write to the VM may block before the caller is dropped.
+TIMEOUT = 60
 # The top-level fields 2.1.345 sent in the same runs, plus tool_choice and
 # cache_control, which leave the price per token alone and which the CLI may
-# send in turns a stub run doesn't reach. Everything else is refused by name:
+# send in turns a stub run doesn't reach, and temperature, which the CLI's side
+# queries can send: the API refuses it for claude-opus-5-5 and the CLI then
+# resends without it, so it never reaches a billed answer. Everything else is
+# refused by name:
 # speed and inference_geo bill at a premium the budget doesn't count, and
 # others (fallbacks, service_tier, mcp_servers, container) route or bill
 # work elsewhere.
@@ -90,6 +104,7 @@ FIELDS = {
     "output_config",
     "stream",
     "system",
+    "temperature",
     "thinking",
     "tool_choice",
     "tools",
@@ -108,6 +123,7 @@ count = 0
 forwarded = 0
 counted_tokens = 0
 spent = 0.0
+refused = {}
 
 
 def fetches(o):
@@ -199,7 +215,7 @@ def save_state():
     tmp = STATE + ".tmp"
     with open(tmp, "w") as f:
         json.dump({"requests": count, "forwarded": forwarded, "count_tokens": counted_tokens,
-                   "spent_usd": round(spent, 6)}, f)
+                   "spent_usd": round(spent, 6), "refused": refused}, f)
     os.replace(tmp, STATE)
 
 
@@ -224,11 +240,17 @@ def log(msg):
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = TIMEOUT
 
     def log_message(self, *args):
         pass
 
-    def refuse(self, code, why):
+    def refuse(self, code, kind, why):
+        """Refuses the request, counting it under kind, a fixed word of ours
+        (why can hold values from the VM)."""
+        with lock:
+            refused[kind] = refused.get(kind, 0) + 1
+            save_state()
         log("refused %s %s: %s" % (self.command, urlsplit(self.path).path, why))
         body = json.dumps({"type": "error", "error": {"type": "permission_error", "message": "factory guard: " + why}}).encode()
         try:
@@ -242,31 +264,31 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
     def do_GET(self):
-        self.refuse(403, "only POST /v1/messages and /v1/messages/count_tokens")
+        self.refuse(403, "path", "only POST /v1/messages and /v1/messages/count_tokens")
 
     do_HEAD = do_PUT = do_DELETE = do_PATCH = do_GET
 
     def do_POST(self):
         path = urlsplit(self.path).path
         if path not in (MESSAGES, COUNT):
-            return self.refuse(403, "only POST /v1/messages and /v1/messages/count_tokens")
+            return self.refuse(403, "path", "only POST /v1/messages and /v1/messages/count_tokens")
         length = self.headers.get("content-length", "")
         if not length.isdigit() or int(length) > MAX_BODY:
-            return self.refuse(413, "content-length %r isn't a number up to %d" % (length, MAX_BODY))
+            return self.refuse(413, "body size", "content-length %r isn't a number up to %d" % (length, MAX_BODY))
         raw = self.rfile.read(int(length))
         try:
             body = json.loads(raw, object_pairs_hook=unique_keys)
             model, max_tokens = body.get("model"), body.get("max_tokens")
         except (ValueError, AttributeError) as e:
-            return self.refuse(400, "body isn't a JSON object with unique keys: %s" % e)
+            return self.refuse(400, "body", "body isn't a JSON object with unique keys: %s" % e)
         if model != MODEL:
-            return self.refuse(403, "model %r isn't %r" % (model, MODEL))
+            return self.refuse(403, "model", "model %r isn't %r" % (model, MODEL))
         # count_tokens takes no max_tokens and generates nothing.
         if path == MESSAGES and (not isinstance(max_tokens, int) or max_tokens > MAX_TOKENS):
-            return self.refuse(403, "max_tokens %r is over %d" % (max_tokens, MAX_TOKENS))
+            return self.refuse(403, "max_tokens", "max_tokens %r is over %d" % (max_tokens, MAX_TOKENS))
         extra = sorted(set(body) - FIELDS)
         if extra:
-            return self.refuse(403, "top-level fields %s" % ", ".join(extra))
+            return self.refuse(403, "fields", "top-level fields %s" % ", ".join(extra))
         # A tool with a type is one the API runs itself (web search, web
         # fetch, code execution), billed on top of the tokens. The CLI's own
         # tools are plain custom tools.
@@ -274,16 +296,17 @@ class Handler(BaseHTTPRequestHandler):
         server = sorted({str(t.get("type")) if isinstance(t, dict) else "non-object"
                          for t in tools if not isinstance(t, dict) or t.get("type") not in (None, "custom")})
         if server:
-            return self.refuse(403, "server-side tools %s" % ", ".join(server))
+            return self.refuse(403, "server-side tools", "server-side tools %s" % ", ".join(server))
         betas = {b.strip() for h in self.headers.get_all("anthropic-beta") or [] for b in h.split(",") if b.strip()}
-        if betas - BETAS:
-            return self.refuse(403, "anthropic-beta %s" % ", ".join(sorted(betas - BETAS)))
+        allowed = COUNT_BETAS if path == COUNT else BETAS
+        if betas - allowed:
+            return self.refuse(403, "anthropic-beta", "anthropic-beta %s" % ", ".join(sorted(betas - allowed)))
         try:
             fetched = fetches([body.get("messages"), body.get("system")])
         except RecursionError:
-            return self.refuse(400, "body is nested too deeply to check")
+            return self.refuse(400, "body", "body is nested too deeply to check")
         if fetched:
-            return self.refuse(403, "a content block has a URL or file source, which the API would fetch")
+            return self.refuse(403, "source", "a content block has a URL or file source, which the API would fetch")
         with IN_FLIGHT:
             self.forward(path, raw, body)
 
@@ -296,9 +319,9 @@ class Handler(BaseHTTPRequestHandler):
             n, so_far = count, spent
             save_state()
         if n > MAX_REQUESTS:
-            return self.refuse(403, "request %d is past this job's cap of %d" % (n, MAX_REQUESTS))
+            return self.refuse(403, "request cap", "request %d is past this job's cap of %d" % (n, MAX_REQUESTS))
         if so_far >= BUDGET:
-            return self.refuse(403, "this job's answers have cost $%.2f, past its budget of $%.2f" % (so_far, BUDGET))
+            return self.refuse(403, "budget", "this job's answers have cost $%.2f, past its budget of $%.2f" % (so_far, BUDGET))
         with lock:
             if path == MESSAGES:
                 forwarded += 1
@@ -329,7 +352,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.flush()
             except OSError:
                 caller = False
-                log("request %d: the caller hung up; reading the answer to its end to count it" % n)
+                log("request %d: the caller hung up or stopped reading; reading the answer to its end to count it" % n)
 
         try:
             up.request("POST", self.path, raw, headers)
@@ -353,7 +376,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
             except OSError:
                 caller = False
-                log("request %d: the caller hung up; reading the answer to its end to count it" % n)
+                log("request %d: the caller hung up or stopped reading; reading the answer to its end to count it" % n)
             streamed = "text/event-stream" in (resp.getheader("content-type") or "")
             whole = b""
             while True:

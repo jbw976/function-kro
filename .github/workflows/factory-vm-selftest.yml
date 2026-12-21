@@ -26,6 +26,7 @@ on:
       - .github/factory/model-guard.py
       - .github/factory/take-out.sh
       - .github/factory/prepare-review.sh
+      - .github/factory/visible.jq
       - .github/factory/versions.sh
       - .github/workflows/copilot-checks.yml
       - .github/workflows/factory-vm-selftest.yml
@@ -35,6 +36,8 @@ permissions: {}
 
 jobs:
   selftest:
+    # As the review job: the VM (KVM, Firecracker, the tap and its firewall)
+    # has been run only on ubuntu-24.04.
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:

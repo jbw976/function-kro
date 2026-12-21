@@ -32,13 +32,19 @@ if [ -f "${REVIEW:-}/meta.json" ]; then
   # VM from the CLI's stream): they answered from reading alone, which is
   # what a VM whose commands all fail looks like. Without counts (the VM's
   # counter failed, or no cost.json) we can't tell, so the review doesn't
-  # count either, under its own reason. post-review.py applies the same rules.
+  # count either, under its own reason. Nor does one where the model guard
+  # refused a request: that's work a reviewer didn't get. post-review.py
+  # applies the same rules.
   finished=false
   why=null
   cost='{}'
   [ -f "$REVIEW/cost.json" ] && cost=$(jq -c . "$REVIEW/cost.json" 2> /dev/null || echo '{}')
+  refusals=$(jq -c '[(.model_refused // {}) | objects | to_entries[] | select((.value | numbers) > 0)]
+    | if length > 0 then "the model guard refused \(map(.value) | add) request(s): \(map(.key) | join(", "))" else null end' <<< "$cost")
   if [ -f "$REVIEW/findings.json" ] && f=$(jq -ce '.findings | arrays' "$REVIEW/findings.json" 2> /dev/null); then
-    if jq -e '((.commands.bash // 0) | numbers) as $b | ((.commands.bash_failed // 0) | numbers) as $f | $b > $f' <<< "$cost" > /dev/null; then
+    if [ "$refusals" != null ]; then
+      why=$refusals
+    elif jq -e '((.commands.bash // 0) | numbers) as $b | ((.commands.bash_failed // 0) | numbers) as $f | $b > $f' <<< "$cost" > /dev/null; then
       finished=true
       findings=$f
     elif jq -e '(.commands | type) != "object"' <<< "$cost" > /dev/null; then
@@ -48,6 +54,8 @@ if [ -f "${REVIEW:-}/meta.json" ]; then
     fi
   elif [ "$(jq -r '.check // "pass"' <<< "$cost")" != pass ]; then
     why=$(jq -c .check <<< "$cost")
+  elif [ "$cost" != '{}' ]; then
+    why=$(jq -c '"the CLI ended with \(.subtype // "no result"), exit \(.cli_exit // "unknown")"' <<< "$cost")
   fi
   # on_pr: the review is on the PR, posted now or already there for this
   # head from an identical run.
@@ -56,7 +64,7 @@ if [ -f "${REVIEW:-}/meta.json" ]; then
   review=$(jq -cn --argjson finished "$finished" --argjson why "$why" --argjson c "$cost" --argjson on_pr "$on_pr" \
     --arg model "$model" --arg job "${REVIEW_RESULT:-unknown}" \
     '{job: $job, finished: $finished, why: $why, on_pr: $on_pr, model: $model}
-     + ($c | {conclusion, num_turns, total_cost_usd, duration_ms, model_requests, model_count_tokens, model_spent_usd, check, commands})')
+     + ($c | {conclusion, num_turns, total_cost_usd, duration_ms, model_requests, model_count_tokens, model_spent_usd, model_refused, check, commands})')
 fi
 jq -n --arg pr "$PR" --arg issue "$ISSUE" --arg sha "$HEAD_SHA" --arg run "$RUN_URL" \
   --argjson verify "$verdict" --argjson review "$review" --argjson findings "$findings" '

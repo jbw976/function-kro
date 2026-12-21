@@ -75,12 +75,19 @@ def unfinished(d):
         return "findings.json isn't JSON"
     if not isinstance(answer, dict) or not isinstance(answer.get("findings"), list):
         return "findings.json has no findings list"
+    try:
+        cost = json.loads((d / "cost.json").read_text())
+    except (OSError, ValueError):
+        cost = {}
+    if not isinstance(cost, dict):
+        cost = {}
+    # A request the model guard refused is work a reviewer didn't get.
+    refused = cost.get("model_refused")
+    if isinstance(refused, dict) and any(isinstance(v, (int, float)) and v > 0 for v in refused.values()):
+        return "the model guard refused a request"
     # Reviewers whose Bash commands all failed, or who ran none, answered
     # from reading alone.
-    try:
-        commands = json.loads((d / "cost.json").read_text()).get("commands")
-    except (OSError, ValueError, AttributeError):
-        commands = None
+    commands = cost.get("commands")
     if not isinstance(commands, dict):
         return "couldn't count the reviewer's commands"
     ran, failed = commands.get("bash") or 0, commands.get("bash_failed") or 0

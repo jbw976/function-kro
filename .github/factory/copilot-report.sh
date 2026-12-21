@@ -16,7 +16,8 @@
 # result), REVIEW (the review's output dir, missing when it didn't run;
 # findings.json only when the reviewer gave its answer), REVIEW_RESULT (the
 # review job's result), POSTED (what post-review.py did, missing when it
-# didn't run or failed), RUN_URL, OUT.
+# didn't run or failed), RUN_CANCELLED (true when the run was cancelled),
+# RUN_URL, OUT.
 set -euo pipefail
 
 lib=$(cd "$(dirname "$0")" && pwd)
@@ -48,7 +49,10 @@ if [ -f "${REVIEW:-}/meta.json" ]; then
   [ -f "$REVIEW/cost.json" ] && cost=$(jq -c . "$REVIEW/cost.json" 2> /dev/null || echo '{}')
   refusals=$(jq -c '[(.model_refused // {}) | objects | to_entries[] | select((.value | numbers) > 0)]
     | if length > 0 then "the model guard refused \(map(.value) | add) request(s): \(map(.key) | join(", "))" else null end' <<< "$cost")
-  if [ -f "$REVIEW/findings.json" ] && f=$(jq -ce '.findings | arrays' "$REVIEW/findings.json" 2> /dev/null); then
+  if [ -f "$REVIEW/findings.json" ] && ! jq -e '.findings | arrays | all(type == "object")' "$REVIEW/findings.json" > /dev/null 2>&1; then
+    why='"the review'"'"'s output was malformed"'
+  elif [ -f "$REVIEW/findings.json" ]; then
+    f=$(jq -c '.findings' "$REVIEW/findings.json")
     if [ "$refusals" != null ]; then
       why=$refusals
     elif jq -e '((.commands.bash // 0) | numbers) as $b | ((.commands.bash_failed // 0) | numbers) as $f | $b > $f' <<< "$cost" > /dev/null; then
@@ -77,7 +81,7 @@ jq -n --arg pr "$PR" --arg issue "$ISSUE" --arg sha "$HEAD_SHA" --arg run "$RUN_
   --argjson verify "$verdict" --argjson review "$review" --argjson findings "$findings" '
   {pr: ($pr | tonumber), issue: ($issue | tonumber), head_sha: $sha, run: $run,
    verify: {pass: $verify.pass, checks: $verify.checks, reasons: $verify.reasons},
-   review: $review, blocking: ([$findings[] | select(.severity == "blocking")] | length)}' > result.json
+   review: $review, blocking: ([$findings[] | objects | select(.severity == "blocking")] | length)}' > result.json
 
 # The statuses go first and need nothing but our own results, so a GitHub
 # API hiccup while reading Copilot's logs below can't leave the PR without
@@ -85,17 +89,41 @@ jq -n --arg pr "$PR" --arg issue "$ISSUE" --arg sha "$HEAD_SHA" --arg run "$RUN_
 # with a finished review that is on the PR and found nothing blocking. A VM
 # whose tools don't work skips the review (run-job's tool check), so it never
 # finishes. And a green review must never stand beside a PR with no review on
-# it. Both are posted even when post-status.sh already posted verify's, so a
+# it. verify's is posted again even though post-status.sh posted it, so a
 # failed post there can't leave that row pending.
 jq -nc -L "$lib" --argjson v "$raw" --arg job "${VERIFY_RESULT:-unknown}" \
   'include "statuses"; $v | verify_status($job)' > verify-status.json
 jq -c -L "$lib" --slurpfile v verify-status.json --arg job "${REVIEW_RESULT:-unknown}" \
-  'include "statuses"; review_status($job; $v[0])' result.json > review-status.json
-for row in verify review; do
+  --arg vjob "${VERIFY_RESULT:-unknown}" --argjson cancelled "${RUN_CANCELLED:-false}" \
+  'include "statuses"; review_status({job: $job, verify_job: $vjob, verify_short: $v[0].short, cancelled: $cancelled})' \
+  result.json > review-status.json
+rows="verify review"
+# verify's job succeeded but this job couldn't read its verdict (the download
+# failed): the verified job already posted verify's row from the verdict, so
+# we leave it, rather than turn a correct green red. The review's row gets its
+# real result, with a note.
+if [ "$raw" = null ] && [ "${VERIFY_RESULT:-}" = success ]; then
+  rows=review
+  jq -c '{state: "unknown", short: "", description: "not posted again: report couldn'"'"'t read verify'"'"'s verdict"}' \
+    <<< '{}' > verify-status.json
+  jq -c '(.description + " (report couldn'"'"'t read verify'"'"'s verdict)") as $d
+    | if ($d | length) <= 140 then .description = $d else . end' review-status.json > review-status.tmp
+  mv review-status.tmp review-status.json
+fi
+# Each post gets three tries, and a row that still fails doesn't stop the
+# other or the ledger; the script fails at the end, and the workflow's settle
+# job then turns a row this run left pending red.
+post_failed=0
+for row in $rows; do
   jq -L "$lib" --arg c "factory / ${row}" --arg url "$RUN_URL" 'include "statuses"; status_body($c; $url)' \
     "${row}-status.json" > "status-${row}.json"
-  gh api -X POST "repos/${REPO}/statuses/${HEAD_SHA}" --input "status-${row}.json" \
-    --jq '"status: \(.context) \(.state): \(.description)"'
+  for i in 1 2 3; do
+    gh api -X POST "repos/${REPO}/statuses/${HEAD_SHA}" --input "status-${row}.json" \
+      --jq '"status: \(.context) \(.state): \(.description)"' && continue 2
+    [ "$i" = 3 ] || sleep 5
+  done
+  echo "::warning::Couldn't post the factory / ${row} status."
+  post_failed=1
 done
 conclusion=$(jq -rn --slurpfile v verify-status.json --slurpfile r review-status.json \
   'if $v[0].state == "success" and $r[0].state == "success" then "success" else "failure" end')
@@ -154,3 +182,7 @@ stop_token=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
 echo "::stop-commands::${stop_token}"
 jq . ledger.json
 echo "::${stop_token}::"
+
+# A status post that failed after its tries fails the job; settle then turns
+# that row red if it is still pending, naming the failed report.
+exit "$post_failed"

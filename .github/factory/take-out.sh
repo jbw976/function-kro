@@ -12,7 +12,12 @@ raw=$(mktemp -d)
 mkdir -p "$dir"
 
 declare -A cap=([cost.json]=65536 [findings.json]=1048576 [selftest.json]=1048576)
-declare -A shape=([cost.json]='type == "object"' [findings.json]='.findings | type == "array"' [selftest.json]='.probes | type == "array"')
+# A finding needs schema.json's fields with their types; what reads findings
+# after this (copilot-report.sh, post-review.py) can then index them.
+finding='type == "object" and (.path | type) == "string" and (.line | type) == "number"
+  and (.severity | IN("blocking", "issue", "nit"))
+  and (.confidence | type) == "string" and (.rule | type) == "string" and (.body | type) == "string"'
+declare -A shape=([cost.json]='type == "object"' [findings.json]=".findings | type == \"array\" and all(${finding})" [selftest.json]='.probes | type == "array"')
 
 # tar -tv's first column starts with the member type: - for a regular file.
 tar -tvf "$tar_file" > "$raw.list" 2> /dev/null || true

@@ -75,6 +75,8 @@ def unfinished(d):
         return "findings.json isn't JSON"
     if not isinstance(answer, dict) or not isinstance(answer.get("findings"), list):
         return "findings.json has no findings list"
+    if not all(isinstance(f, dict) for f in answer["findings"]):
+        return "findings.json has a finding that isn't an object"
     try:
         cost = json.loads((d / "cost.json").read_text())
     except (OSError, ValueError):

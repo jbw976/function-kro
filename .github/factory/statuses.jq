@@ -25,40 +25,49 @@ def reason_words:
    "generated failed": "generated code is out of date"}[.] // .;
 
 # verify_status($job): input is verify's verdict.json without its output, or
-# null when there is none; $job is the verify job's result. short says why the
-# review was skipped, when it was.
+# null when there is none; $job is the verify job's result. Green only when
+# the job succeeded and the verdict passed. short says why the review was
+# skipped, when it was.
 def verify_status($job):
-  if type != "object" then
-    {state: "failure", short: "verify didn't finish",
-     description: (if $job == "success" then "verify's verdict couldn't be read; see the run"
-       else "verify didn't finish: its job ended in \($job); see the run" end)}
-  elif .pass == true then
+  def red($short; $d): {state: "failure", short: $short, description: $d};
+  if $job == "cancelled" then red("verify was cancelled"; "verify was cancelled; see the run")
+  elif type != "object" then
+    if $job == "success" then red("verify's verdict couldn't be read"; "verify's verdict couldn't be read; see the run")
+    else red("verify didn't finish"; "verify didn't finish: its job ended in \($job); see the run") end
+  elif .pass == true and $job == "success" then
     .checks as $c
     | [["build", "build"], ["test", "tests"], ["lint", "lint"], ["tidy", "go mod tidy"], ["generated", "generated code"]]
     | map(select($c[.[0]] == "pass") | .[1]) as $passed
     | {state: "success", short: "",
        description: ((if ($passed | length) > 0 then ($passed | and_join) + " pass; " else "" end)
          + (if $c["bugfix-fails-on-base"] == "pass" then "the new tests fail without the fix; " else "" end)
-         + "files allowed")}
+         + "only allowed files changed")}
+  elif .pass == true then red("verify failed"; "verify's checks passed but its job ended in \($job); see the run")
   else
     [(.reasons // [])[] | tostring | reason_words] as $r
-    | {state: "failure", short: "verify failed",
-       description: (if ($r | length) == 0 then "verify failed; see the run"
-         elif (($r | join("; ")) + "; see the run" | length) <= 140 then ($r | join("; ")) + "; see the run"
-         else $r[0] | fit_with(" (and \($r | length - 1) more); see the run") end)}
+    | red("verify failed";
+        if ($r | length) == 0 then "verify failed; see the run"
+        elif (($r | join("; ")) + "; see the run" | length) <= 140 then ($r | join("; ")) + "; see the run"
+        elif ($r | length) == 1 then $r[0] | fit_with("; see the run")
+        else $r[0] | fit_with(" (and \($r | length - 1) more); see the run") end)
   end;
 
-# review_status($job; $verify): input is copilot-report.sh's result.json;
-# $job is the review job's result and $verify what verify_status said. Green
-# only for a finished review that is on the PR with no blocking finding.
-def review_status($job; $verify):
+# review_status($c): input is copilot-report.sh's result.json. $c has job
+# (the review job's result), verify_job (the verify job's result; the review
+# runs only after verify's job succeeded), verify_short (verify_status's
+# short) and cancelled (the run was cancelled). Green only for a finished
+# review that is on the PR with no blocking finding.
+def review_status($c):
   def red($d): {state: "failure", description: $d};
-  if $verify.state != "success" then red("skipped: \($verify.short)")
-  elif $job != "success" then red("the review job ended in \($job); see the run")
+  if $c.verify_job != "success" then red("skipped: \($c.verify_short)")
+  elif $c.job == "cancelled" or ($c.job == "skipped" and $c.cancelled) then red("the review was cancelled; see the run")
+  elif $c.job != "success" then red("the review job ended in \($c.job); see the run")
   elif .review == null then red("the review's output couldn't be read; see the run")
   elif (.review.finished | not) then
     red("the review didn't finish" + (if .review.why then " (\(.review.why))" else "" end) | fit_with("; see the run"))
-  elif (.review.on_pr | not) then red("the review wasn't posted on the PR; see the run")
+  elif (.review.on_pr | not) then
+    red(if $c.cancelled then "the run was cancelled before the review was posted; see the run"
+      else "the review wasn't posted on the PR; see the run" end)
   elif .blocking == 0 then {state: "success", description: "no blocking findings, see the review"}
   else red("\(.blocking) blocking finding\(if .blocking == 1 then "" else "s" end), see the review")
   end;

@@ -4,28 +4,44 @@
 # pending from the start instead of waiting for a status that isn't there
 # yet. statuses.jq has the words; copilot-report.sh posts the final ones.
 #   started   both rows pending, as soon as find knows the PR and its head
-#   verified  verify's result, and review pending (its job starts now) or
-#             failed (it won't run, because verify didn't pass)
-# Runs no PR code or model. verified reads verify's verdict.json, whose pass,
-# checks and reasons only verify.sh writes, and drops its output, which holds
-# PR-controlled text.
+#   verified  verify's result, and review pending (its job starts now, since
+#             verify's job succeeded) or failed (it won't run)
+# Runs no PR code or model. verified reads verify's verdict.json and drops
+# its output, which holds PR-controlled text. The reasons it keeps are
+# verify.sh's, but some name changed paths or test names from the diff;
+# verify.sh limits those to characters that can't form a workflow command,
+# and they only ever go into a status description as a jq string.
 #
-# Env: GH_TOKEN, REPO, HEAD_SHA, RUN_URL; for verified also VERDICT (missing
-# when verify didn't finish) and VERIFY_RESULT (the verify job's result).
+# Env: GH_TOKEN, REPO, HEAD_SHA, RUN_URL; for started also TYPE (the issue's
+# type label); for verified also VERDICT (missing when verify didn't finish)
+# and VERIFY_RESULT (the verify job's result).
 set -euo pipefail
 
 lib=$(dirname "$0")
+body=$(mktemp)
+failed=0
 
-# post <context> <state> <description>
+# post <context> <state> <description>: three tries, so a passing GitHub
+# error doesn't leave a row as it was. A row that still fails doesn't stop
+# the next one; the script fails at the end instead.
 post() {
+  local i
   jq -n -L "$lib" --arg c "$1" --arg s "$2" --arg d "$3" --arg url "$RUN_URL" \
-    'include "statuses"; {state: $s, description: $d} | status_body($c; $url)' \
-    | gh api -X POST "repos/${REPO}/statuses/${HEAD_SHA}" --input - --jq '"status: \(.context) \(.state): \(.description)"'
+    'include "statuses"; {state: $s, description: $d} | status_body($c; $url)' > "$body"
+  for i in 1 2 3; do
+    gh api -X POST "repos/${REPO}/statuses/${HEAD_SHA}" --input "$body" \
+      --jq '"status: \(.context) \(.state): \(.description)"' && return 0
+    [ "$i" = 3 ] || sleep 5
+  done
+  echo "::warning::Couldn't post the $1 status."
+  failed=1
 }
 
 case ${1:-} in
   started)
-    post "factory / verify" pending "running: changed files, build, tests, lint and generated code"
+    checks="changed files, build, lint, go mod tidy, generated code and tests"
+    [ "${TYPE:-}" != type:bugfix ] || checks="changed files, build, lint, go mod tidy, generated code, tests, and the new tests failing without the fix and passing with it"
+    post "factory / verify" pending "running: ${checks}"
     post "factory / review" pending "waiting for verify"
     ;;
   verified)
@@ -33,7 +49,7 @@ case ${1:-} in
     if [ -f "${VERDICT:-}" ]; then verdict=$(jq -c 'del(.output)' "$VERDICT" 2> /dev/null || echo null); fi
     v=$(jq -nc -L "$lib" --argjson v "$verdict" --arg job "${VERIFY_RESULT:-unknown}" 'include "statuses"; $v | verify_status($job)')
     post "factory / verify" "$(jq -r .state <<< "$v")" "$(jq -r .description <<< "$v")"
-    if [ "$(jq -r .state <<< "$v")" = success ]; then
+    if [ "${VERIFY_RESULT:-}" = success ]; then
       post "factory / review" pending "running in a VM; findings will go on the PR as a review"
     else
       post "factory / review" failure "skipped: $(jq -r .short <<< "$v")"
@@ -44,3 +60,5 @@ case ${1:-} in
     exit 2
     ;;
 esac
+rm -f "$body"
+exit "$failed"

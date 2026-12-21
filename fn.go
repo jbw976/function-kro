@@ -615,18 +615,6 @@ func setDesiredCompositeResource(rsp *fnv1.RunFunctionResponse, req *fnv1.RunFun
 		dxr.Resource.Object["status"] = status
 	}
 
-	// GetDesiredCompositeResource doesn't read the readiness an earlier step
-	// set, so we copy it over ourselves.
-	// TODO(jbw976): Remove this once function-sdk-go's
-	// GetDesiredCompositeResource reads readiness, and we've bumped to that
-	// version: https://github.com/crossplane/function-sdk-go/issues/412
-	switch req.GetDesired().GetComposite().GetReady() { //nolint:exhaustive // anything else leaves it unspecified
-	case fnv1.Ready_READY_TRUE:
-		dxr.Ready = resource.ReadyTrue
-	case fnv1.Ready_READY_FALSE:
-		dxr.Ready = resource.ReadyFalse
-	}
-
 	return errors.Wrap(response.SetDesiredCompositeResource(rsp, dxr), "cannot set desired composite resource")
 }
 

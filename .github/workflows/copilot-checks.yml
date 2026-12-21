@@ -406,6 +406,12 @@ jobs:
           POSTED: ${{ runner.temp }}/results/posted.json
         run: python3 .github/factory/post-review.py --repo "$REPO" --pr "$PR" --dir "$REVIEW" --outcome "$POSTED"
 
+      # cancelled() is the documented test for a cancelled run, and only an
+      # if can use it, so this step tells Report.
+      - name: Note a cancelled run
+        if: cancelled()
+        run: echo "RUN_CANCELLED=true" >> "$GITHUB_ENV"
+
       - name: Report
         if: always()
         env:
@@ -420,7 +426,6 @@ jobs:
           REVIEW: ${{ runner.temp }}/results/review
           REVIEW_RESULT: ${{ needs.review.result }}
           POSTED: ${{ runner.temp }}/results/posted.json
-          RUN_CANCELLED: ${{ job.status == 'cancelled' }}
           RUN_ID: ${{ github.run_id }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           OUT: ${{ runner.temp }}/report
@@ -481,34 +486,51 @@ jobs:
             success) why="the run ended without posting this row's result; see the run" ;;
             *) why="the report job ended in ${REPORT_RESULT}; see the run" ;;
           esac
-          got=""
-          for i in 1 2 3; do
-            got=$(gh api "repos/${REPO}/commits/${HEAD_SHA}/statuses?per_page=100") && break
-            got=""
-            [ "$i" = 3 ] || sleep 5
-          done
-          [ -n "$got" ] || { echo "::error::Couldn't read the statuses on ${HEAD_SHA}."; exit 1; }
-          # Each row links to its own job's page, or the run if the lookup fails.
-          jobs=$(gh api "repos/${REPO}/actions/runs/${RUN_ID}/jobs?filter=latest&per_page=100" 2> /dev/null) || jobs='{}'
+          # Every call gives up after 15 s, so a hung one can't use up the job.
+          # read_statuses: the head's statuses, three tries, or nothing.
+          read_statuses() {
+            local i out
+            for i in 1 2 3; do
+              out=$(timeout 15 gh api "repos/${REPO}/commits/${HEAD_SHA}/statuses?per_page=100") && { echo "$out"; return 0; }
+              [ "$i" = 3 ] || sleep 5
+            done
+            return 1
+          }
+          # ours <statuses> <context>: the row's newest status is this run's
+          # pending one (linking the run or one of its jobs), or there is none.
+          ours() {
+            jq -e --arg c "$2" --arg url "$RUN_URL" \
+              '[.[] | select(.context == $c)] | max_by(.id) | . == null or (.state == "pending" and (.target_url == $url or (.target_url | startswith($url + "/"))))' \
+              <<< "$1" > /dev/null
+          }
+          got=$(read_statuses) || { echo "::error::Couldn't read the statuses on ${HEAD_SHA}."; exit 1; }
+          # The red rows link report's job, which holds the reason, or the run.
+          jobs=$(timeout 15 gh api "repos/${REPO}/actions/runs/${RUN_ID}/jobs?filter=latest&per_page=100" 2> /dev/null) || jobs='{}'
+          link=$(jq -r '[(.jobs // [])[] | objects | select(.name == "report") | .html_url | strings | select(startswith("https://"))] | first // empty' <<< "$jobs" 2> /dev/null) || link=""
+          [ -n "$link" ] || link=$RUN_URL
           failed=0
           for row in verify review; do
             ctx="factory / ${row}"
-            link=$(jq -r --arg n "$row" '[(.jobs // [])[] | objects | select(.name == $n) | .html_url | strings | select(startswith("https://"))] | first // empty' <<< "$jobs" 2> /dev/null) || link=""
-            [ -n "$link" ] || link=$RUN_URL
-            if jq -e --arg c "$ctx" --arg url "$RUN_URL" \
-              '[.[] | select(.context == $c)] | max_by(.id) | . == null or (.state == "pending" and (.target_url == $url or (.target_url | startswith($url + "/"))))' \
-              <<< "$got" > /dev/null; then
+            if ! ours "$got" "$ctx"; then
+              echo "${ctx}: final already, left as it is"
+              continue
+            fi
+            # Read again just before posting, so a result another run posted
+            # since the first read isn't overwritten. If this read fails, the
+            # first one stands.
+            now=$(read_statuses) || now=$got
+            if ours "$now" "$ctx"; then
               body=$(jq -n --arg c "$ctx" --arg d "$why" --arg url "$link" \
                 '{state: "failure", context: $c, target_url: $url, description: $d}')
               posted=false
               for i in 1 2 3; do
-                gh api -X POST "repos/${REPO}/statuses/${HEAD_SHA}" --input - \
+                timeout 15 gh api -X POST "repos/${REPO}/statuses/${HEAD_SHA}" --input - \
                   --jq '"status: \(.context) \(.state): \(.description)"' <<< "$body" && { posted=true; break; }
                 [ "$i" = 3 ] || sleep 5
               done
               [ "$posted" = true ] || failed=1
             else
-              echo "${ctx}: final already, left as it is"
+              echo "${ctx}: posted by another run since, left as it is"
             fi
           done
           exit "$failed"

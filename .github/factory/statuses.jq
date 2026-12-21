@@ -52,14 +52,16 @@ def verify_status($job):
         else $r[0] | fit_with(" (and \($r | length - 1) more); see the run") end)
   end;
 
-# review_status($c): input is copilot-report.sh's result.json. $c has job
+# review_status($c): input is copilot-report.sh's result.json. Its link
+# names the job whose page holds the reason: verify's for a skipped review,
+# report's when the review wasn't posted, the review's otherwise. $c has job
 # (the review job's result), verify_job (the verify job's result; the review
 # runs only after verify's job succeeded), verify_short (verify_status's
 # short) and cancelled (the run was cancelled). Green only for a finished
 # review that is on the PR with no blocking finding.
 def review_status($c):
-  def red($d): {state: "failure", description: $d};
-  if $c.verify_job != "success" then red("skipped: \($c.verify_short)")
+  def red($d): {state: "failure", link: "review", description: $d};
+  if $c.verify_job != "success" then red("skipped: \($c.verify_short)") + {link: "verify"}
   elif $c.job == "cancelled" or ($c.job == "skipped" and $c.cancelled) then red("the review was cancelled; see the run")
   elif $c.job != "success" then red("the review job ended in \($c.job); see the run")
   elif .review == null then red("the review's output couldn't be read; see the run")
@@ -67,8 +69,8 @@ def review_status($c):
     red("the review didn't finish" + (if .review.why then " (\(.review.why))" else "" end) | fit_with("; see the run"))
   elif (.review.on_pr | not) then
     red(if $c.cancelled then "the run was cancelled before the review was posted; see the run"
-      else "the review wasn't posted on the PR; see the run" end)
-  elif .blocking == 0 then {state: "success", description: "no blocking findings, see the review"}
+      else "the review wasn't posted on the PR; see the run" end) + {link: "report"}
+  elif .blocking == 0 then {state: "success", link: "review", description: "no blocking findings, see the review"}
   else red("\(.blocking) blocking finding\(if .blocking == 1 then "" else "s" end), see the review")
   end;
 

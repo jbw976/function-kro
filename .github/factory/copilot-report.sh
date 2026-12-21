@@ -49,7 +49,10 @@ if [ -f "${REVIEW:-}/meta.json" ]; then
   [ -f "$REVIEW/cost.json" ] && cost=$(jq -c . "$REVIEW/cost.json" 2> /dev/null || echo '{}')
   refusals=$(jq -c '[(.model_refused // {}) | objects | to_entries[] | select((.value | numbers) > 0)]
     | if length > 0 then "the model guard refused \(map(.value) | add) request(s): \(map(.key) | join(", "))" else null end' <<< "$cost")
-  if [ -f "$REVIEW/findings.json" ] && ! jq -e '.findings | arrays | all(type == "object")' "$REVIEW/findings.json" > /dev/null 2>&1; then
+  # take-out.sh lists in dropped.json what it refused from the VM, so an
+  # answer of the wrong shape reads as malformed, not as however the CLI ended.
+  if { [ -f "$REVIEW/findings.json" ] && ! jq -e '.findings | arrays | all(type == "object")' "$REVIEW/findings.json" > /dev/null 2>&1; } \
+    || { [ ! -f "$REVIEW/findings.json" ] && jq -e 'index("findings.json") != null' "$REVIEW/dropped.json" > /dev/null 2>&1; }; then
     why='"the review'"'"'s output was malformed"'
   elif [ -f "$REVIEW/findings.json" ]; then
     f=$(jq -c '.findings' "$REVIEW/findings.json")
@@ -104,8 +107,12 @@ rows="verify review"
 # real result, with a note.
 if [ "$raw" = null ] && [ "${VERIFY_RESULT:-}" = success ]; then
   rows=review
-  jq -c '{state: "unknown", short: "", description: "not posted again: report couldn'"'"'t read verify'"'"'s verdict"}' \
+  # verify's job succeeds only when its verdict passed, so the row verified
+  # posted is green; the ledger says the same, and why it has no checks.
+  jq -c '{state: "success", short: "", link: "verify", description: "verify'"'"'s job passed; report couldn'"'"'t read its verdict"}' \
     <<< '{}' > verify-status.json
+  jq -c '.verify = {pass: true, checks: {}, reasons: [], unread: "report couldn'"'"'t read verify'"'"'s verdict; its job passed"}' \
+    result.json > result.tmp && mv result.tmp result.json
   jq -c '(.description + " (report couldn'"'"'t read verify'"'"'s verdict)") as $d
     | if ($d | length) <= 140 then .description = $d else . end' review-status.json > review-status.tmp
   mv review-status.tmp review-status.json
@@ -117,7 +124,7 @@ fi
 post_failed=0
 urls=$(bash "$lib/job-urls.sh") || urls='{}'
 for row in $rows; do
-  url=$(jq -r --arg r "$row" '.[$r] // empty' <<< "$urls" 2> /dev/null) || url=""
+  url=$(jq -r --arg r "$(jq -r --arg r "$row" '.link // $r' "${row}-status.json")" '.[$r] // empty' <<< "$urls" 2> /dev/null) || url=""
   [ -n "$url" ] || url=$RUN_URL
   jq -L "$lib" --arg c "factory / ${row}" --arg url "$url" 'include "statuses"; status_body($c; $url)' \
     "${row}-status.json" > "status-${row}.json"
@@ -171,7 +178,7 @@ jq -n --arg sha "$HEAD_SHA" --arg c "$conclusion" --arg title "$title" --slurpfi
    output: {
      title: $title,
      summary: ([
-       "**verify:** " + ([$l.verify.checks | to_entries[] | "\(.key) \(.value)"] | join(", ")),
+       "**verify:** " + (if $l.verify.unread then $l.verify.unread else ([$l.verify.checks | to_entries[] | "\(.key) \(.value)"] | join(", ")) end),
        ($l.verify.reasons[] | "- not done: \(.)"),
        "",
        "**review:** " + (if $l.review == null then "didn'"'"'t run" else "finished=\($l.review.finished), cost \(if $l.review.total_cost_usd == null then "unknown" else "$\($l.review.total_cost_usd)" end), model requests \($l.review.model_requests // "unknown") (guard counted \(if $l.review.model_spent_usd == null then "unknown" else "$\($l.review.model_spent_usd)" end)), tool check: \($l.review.check // "unknown")" end),

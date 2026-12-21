@@ -27,12 +27,13 @@ failed=0
 # urls: each row's Details link.
 urls=$(bash "$lib/job-urls.sh") || urls='{}'
 
-# post <row> <state> <description>: posts `factory / <row>`, three tries, so
-# a passing GitHub error doesn't leave a row as it was. A row that still
-# fails doesn't stop the next one; the script fails at the end instead.
+# post <row> <state> <description> [job]: posts `factory / <row>`, linking
+# the page of <job> (the row's own by default), three tries, so a passing
+# GitHub error doesn't leave a row as it was. A row that still fails doesn't
+# stop the next one; the script fails at the end instead.
 post() {
   local i url
-  url=$(jq -r --arg r "$1" '.[$r] // empty' <<< "$urls" 2> /dev/null) || url=""
+  url=$(jq -r --arg r "${4:-$1}" '.[$r] // empty' <<< "$urls" 2> /dev/null) || url=""
   [ -n "$url" ] || url=$RUN_URL
   jq -n -L "$lib" --arg c "factory / $1" --arg s "$2" --arg d "$3" --arg url "$url" \
     'include "statuses"; {state: $s, description: $d} | status_body($c; $url)' > "$body"
@@ -60,7 +61,7 @@ case ${1:-} in
     if [ "${VERIFY_RESULT:-}" = success ]; then
       post review pending "running in a VM; findings will go on the PR as a review"
     else
-      post review failure "skipped: $(jq -r .short <<< "$v")"
+      post review failure "skipped: $(jq -r .short <<< "$v")" verify
     fi
     ;;
   *)

@@ -3,7 +3,9 @@
 # nothing about the tar. Only the names run-job writes are taken, each only
 # when the tar holds exactly one member by that name, it's a regular file (no
 # symlink, hard link or device) and it's under its size cap, and each must be
-# JSON of the right shape before anything prints or uploads it.
+# JSON of the right shape before anything prints or uploads it. What it
+# refuses is listed in dropped.json, so report can tell a malformed answer
+# from none.
 set -euo pipefail
 
 tar_file=$1
@@ -11,6 +13,7 @@ dir=$2
 raw=$(mktemp -d)
 mkdir -p "$dir"
 
+dropped=()
 declare -A cap=([cost.json]=65536 [findings.json]=1048576 [selftest.json]=1048576)
 # A finding needs schema.json's fields with their types; what reads findings
 # after this (copilot-report.sh, post-review.py) can then index them.
@@ -26,6 +29,7 @@ for f in cost.json findings.json selftest.json; do
   [ -n "$lines" ] || continue
   if [ "$(wc -l <<< "$lines")" != 1 ] || [ "${lines:0:1}" != - ]; then
     echo "::warning::Dropped ${f} from the VM's output: not a single regular file."
+    dropped+=("$f")
     continue
   fi
   tar -xf "$tar_file" -C "$raw" --no-same-owner --no-same-permissions "./$f"
@@ -35,7 +39,9 @@ for f in cost.json findings.json selftest.json; do
     cp "$p" "$dir/$f"
   else
     echo "::warning::Dropped ${f} from the VM's output: not a plain JSON file of the right shape under ${cap[$f]} bytes."
+    dropped+=("$f")
   fi
 done
+[ "${#dropped[@]}" -eq 0 ] || jq -nc '$ARGS.positional' --args "${dropped[@]}" > "$dir/dropped.json"
 rm -rf "$raw" "$raw.list"
 ls -l "$dir"

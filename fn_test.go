@@ -4253,6 +4253,51 @@ func TestRunFunction(t *testing.T) {
 				},
 			},
 		},
+		"GraphNestedTemplateNotAnObject": {
+			reason: "A template inside a nested graph that isn't a JSON object should return a fatal result naming the node's path",
+			args: args{
+				req: &fnv1.RunFunctionRequest{
+					Meta: &fnv1.RequestMeta{Tag: "test", Capabilities: []fnv1.Capability{fnv1.Capability_CAPABILITY_CAPABILITIES, fnv1.Capability_CAPABILITY_REQUIRED_SCHEMAS}},
+					Input: resource.MustStructJSON(`{
+						"apiVersion": "kro.fn.crossplane.io/v1alpha1",
+						"kind": "Graph",
+						"nodes": [{
+							"id": "backend",
+							"graph": {
+								"nodes": [{
+									"id": "cm",
+									"template": ["not", "an", "object"]
+								}]
+							}
+						}]
+					}`),
+					Observed: &fnv1.State{
+						Composite: &fnv1.Resource{
+							Resource: resource.MustStructJSON(`{
+								"apiVersion": "example.crossplane.io/v1",
+								"kind": "XBucket",
+								"metadata": {"name": "test-bucket"},
+								"spec": {"bucketName": "my-bucket"}
+							}`),
+						},
+					},
+					RequiredSchemas: map[string]*fnv1.Schema{
+						"example.crossplane.io/v1, Kind=XBucket": schemaXBucket,
+						"/v1, Kind=ConfigMap":                    schemaConfigMap,
+					},
+				},
+			},
+			want: want{
+				rsp: &fnv1.RunFunctionResponse{
+					Meta: &fnv1.ResponseMeta{Tag: "test", Ttl: durationpb.New(response.DefaultTTL)},
+					Results: []*fnv1.Result{{
+						Severity: fnv1.Severity_SEVERITY_FATAL,
+						Message:  `cannot unmarshal resource id "backend/cm": json: cannot unmarshal array into Go value of type map[string]interface {}`,
+						Target:   fnv1.Target_TARGET_COMPOSITE.Enum(),
+					}},
+				},
+			},
+		},
 		"GraphNestedGraph": {
 			reason: "A nested graph's resources should be named by their path, so they don't collide with a top-level node of the same ID, and other nodes should read them under the graph's ID",
 			args: args{

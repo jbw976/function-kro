@@ -91,6 +91,7 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
+      actions: read
       contents: read
       statuses: write
     steps:
@@ -105,6 +106,7 @@ jobs:
           REPO: ${{ github.repository }}
           HEAD_SHA: ${{ needs.find.outputs.head-sha }}
           TYPE: ${{ needs.find.outputs.type }}
+          RUN_ID: ${{ github.run_id }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: bash .github/factory/post-status.sh started
 
@@ -169,6 +171,7 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
+      actions: read
       contents: read
       statuses: write
     steps:
@@ -193,6 +196,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           HEAD_SHA: ${{ needs.find.outputs.head-sha }}
+          RUN_ID: ${{ github.run_id }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           VERDICT: ${{ runner.temp }}/verdict/verdict.json
           VERIFY_RESULT: ${{ needs.verify.result }}
@@ -412,6 +416,7 @@ jobs:
           REVIEW_RESULT: ${{ needs.review.result }}
           POSTED: ${{ runner.temp }}/results/posted.json
           RUN_CANCELLED: ${{ job.status == 'cancelled' }}
+          RUN_ID: ${{ github.run_id }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           OUT: ${{ runner.temp }}/report
         run: bash .github/factory/copilot-report.sh
@@ -427,7 +432,8 @@ jobs:
           if-no-files-found: ignore
 
   # The last word on both rows. Any row whose newest status is still this
-  # run's pending one, or that has no status at all, turns red, so no row says
+  # run's pending one (linking to this run or one of its jobs), or that has
+  # no status at all, turns red, so no row says
   # a run is going after it ended: a status post that kept failing, a script
   # error, a lost runner, a cancel. A row another run posted, or that report
   # finished, is left alone, so after a normal run this does nothing. Plain gh
@@ -438,6 +444,7 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
+      actions: read
       statuses: write
     steps:
       - name: Turn rows still pending red
@@ -446,6 +453,7 @@ jobs:
           REPO: ${{ github.repository }}
           HEAD_SHA: ${{ needs.find.outputs.head-sha }}
           REPORT_RESULT: ${{ needs.report.result }}
+          RUN_ID: ${{ github.run_id }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           case $REPORT_RESULT in
@@ -460,12 +468,17 @@ jobs:
             [ "$i" = 3 ] || sleep 5
           done
           [ -n "$got" ] || { echo "::error::Couldn't read the statuses on ${HEAD_SHA}."; exit 1; }
+          # Each row links to its own job's page, or the run if the lookup fails.
+          jobs=$(gh api "repos/${REPO}/actions/runs/${RUN_ID}/jobs?filter=latest&per_page=100" 2> /dev/null) || jobs='{}'
           failed=0
-          for ctx in "factory / verify" "factory / review"; do
+          for row in verify review; do
+            ctx="factory / ${row}"
+            link=$(jq -r --arg n "$row" '[(.jobs // [])[] | objects | select(.name == $n) | .html_url | strings | select(startswith("https://"))] | first // empty' <<< "$jobs" 2> /dev/null) || link=""
+            [ -n "$link" ] || link=$RUN_URL
             if jq -e --arg c "$ctx" --arg url "$RUN_URL" \
-              '[.[] | select(.context == $c)] | max_by(.id) | . == null or (.state == "pending" and .target_url == $url)' \
+              '[.[] | select(.context == $c)] | max_by(.id) | . == null or (.state == "pending" and (.target_url == $url or (.target_url | startswith($url + "/"))))' \
               <<< "$got" > /dev/null; then
-              body=$(jq -n --arg c "$ctx" --arg d "$why" --arg url "$RUN_URL" \
+              body=$(jq -n --arg c "$ctx" --arg d "$why" --arg url "$link" \
                 '{state: "failure", context: $c, target_url: $url, description: $d}')
               posted=false
               for i in 1 2 3; do

@@ -17,7 +17,7 @@
 # findings.json only when the reviewer gave its answer), REVIEW_RESULT (the
 # review job's result), POSTED (what post-review.py did, missing when it
 # didn't run or failed), RUN_CANCELLED (true when the run was cancelled),
-# RUN_URL, OUT.
+# RUN_ID, RUN_URL, OUT.
 set -euo pipefail
 
 lib=$(cd "$(dirname "$0")" && pwd)
@@ -113,9 +113,13 @@ fi
 # Each post gets three tries, and a row that still fails doesn't stop the
 # other or the ledger; the script fails at the end, and the workflow's settle
 # job then turns a row this run left pending red.
+# Each row links to its own job's page (job-urls.sh), or the run.
 post_failed=0
+urls=$(bash "$lib/job-urls.sh") || urls='{}'
 for row in $rows; do
-  jq -L "$lib" --arg c "factory / ${row}" --arg url "$RUN_URL" 'include "statuses"; status_body($c; $url)' \
+  url=$(jq -r --arg r "$row" '.[$r] // empty' <<< "$urls" 2> /dev/null) || url=""
+  [ -n "$url" ] || url=$RUN_URL
+  jq -L "$lib" --arg c "factory / ${row}" --arg url "$url" 'include "statuses"; status_body($c; $url)' \
     "${row}-status.json" > "status-${row}.json"
   for i in 1 2 3; do
     gh api -X POST "repos/${REPO}/statuses/${HEAD_SHA}" --input "status-${row}.json" \

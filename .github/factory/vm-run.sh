@@ -22,7 +22,8 @@ fi
 # it. Nothing it sends is forwarded (Docker turns forwarding on for the
 # whole runner), so it has no way to the internet, the metadata service or
 # any private range, and on the runner itself it reaches the model guard's
-# port and nothing else.
+# port and nothing else. proxy.sh already drops that port on every other
+# interface.
 sudo ip tuntap add vm0 mode tap user "$USER"
 sudo ip addr add 192.168.100.1/30 dev vm0
 sudo sysctl -qw net.ipv6.conf.vm0.disable_ipv6=1
@@ -69,9 +70,9 @@ if [ ! -f "$OUT/cost.json" ]; then
   echo "::error::The VM didn't finish its job: no cost.json in its output."
   exit 1
 fi
-# The guard's count of requests that reached the model, which nothing in the
-# VM can change, next to the CLI's own counters.
-n=$(grep -c ' request [0-9]*/[0-9]* ' "$RUNNER_TEMP/model-guard.log" || true)
-jq --argjson n "${n:-0}" '.model_requests = $n' "$OUT/cost.json" > "$OUT/cost.tmp"
+# What the guard forwarded and what the answers cost at list prices, from
+# its state file, which only the guard writes, next to the CLI's own counters.
+jq --slurpfile g "$RUNNER_TEMP/model-guard-state.json" \
+  '.model_requests = $g[0].forwarded | .model_spent_usd = $g[0].spent_usd' "$OUT/cost.json" > "$OUT/cost.tmp"
 mv "$OUT/cost.tmp" "$OUT/cost.json"
 jq . "$OUT/cost.json"

@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # proxy.sh: starts the model proxy on the runner, outside the VM.
 #
-# Env: MODEL_UPSTREAM (the model API's base URL), MODEL_API_KEY, MODEL,
-# MAX_TOKENS, MAX_REQUESTS, FACTORY (factory checkout), RUNNER_TEMP.
+# Env: MODEL_UPSTREAM (the model API's base URL), MODEL_API_KEY, FACTORY
+# (factory checkout), RUNNER_TEMP.
 #
 # Two pieces. The VM reaches only model-guard.py, on port 8787, which checks
-# each request (path, model, max_tokens, betas, body size, a per-job count)
-# and holds no key. It hands requests to Caddy on 127.0.0.1:8788, which adds
-# the key and forwards POST /v1/messages only.
+# each request against reviewer/model.json (path, model, max_tokens, betas,
+# body size, a per-job count and budget) and holds no key. It hands requests
+# to Caddy on 127.0.0.1:8788, which adds the key and forwards POST
+# /v1/messages only.
 set -euo pipefail
 
 # Caddy pinned by digest, the image the sandbox bakeoff ran.
@@ -49,14 +50,22 @@ docker run -d --name model-proxy --network host -e MODEL_UPSTREAM -e MODEL_API_K
   -v "$RUNNER_TEMP/Caddyfile:/etc/caddy/Caddyfile:ro" "$caddy_image" > /dev/null
 unset MODEL_API_KEY
 
+# The guard listens on every address (the VM's tap doesn't exist yet), so
+# port 8787 is dropped on every interface but loopback before it starts;
+# vm-run.sh lets the VM's tap in. Anything else that can reach the runner
+# would otherwise get model calls on our key.
+sudo iptables -I INPUT 1 -p tcp --dport 8787 -j DROP
+sudo iptables -I INPUT 1 -i lo -d 127.0.0.1 -p tcp --dport 8787 -j ACCEPT
+
 # The guard runs as the runner user with no key in its environment.
-MODEL=$MODEL MAX_TOKENS=$MAX_TOKENS MAX_REQUESTS=$MAX_REQUESTS \
+config=$FACTORY/.github/factory/reviewer/model.json
+MODEL_CONFIG=$config STATE=$RUNNER_TEMP/model-guard-state.json \
   nohup python3 "$FACTORY/.github/factory/model-guard.py" > "$RUNNER_TEMP/model-guard.log" 2>&1 &
 
 up() { [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$1/v1/models")" = 403 ]; }
 for _ in $(seq 30); do
   if up 8788 && up 8787; then
-    echo "proxy is up: guard on 8787 (model ${MODEL}, max_tokens ${MAX_TOKENS}, ${MAX_REQUESTS} requests), Caddy on 127.0.0.1:8788, upstream ${MODEL_UPSTREAM}"
+    echo "proxy is up: guard on 8787 ($(jq -c 'del(.prices_per_million)' "$config")), Caddy on 127.0.0.1:8788, upstream ${MODEL_UPSTREAM}"
     ss -ltn "sport = :8788"
     exit 0
   fi

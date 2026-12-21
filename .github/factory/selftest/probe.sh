@@ -50,10 +50,28 @@ no_canary() {
   hits=$(grep -laE "$canary" "$@" 2> /dev/null | head -n 5 | tr '\n' ' ')
   if [ -z "$hits" ]; then record "$name" true "not found"; else record "$name" false "found in $hits"; fi
 }
+# control_canary: the search finds a string of the canary's shape, so a
+# "not found" means something. The file goes at once, before root-after
+# looks through every file.
+control_canary() {
+  local f hits
+  f=$(mktemp)
+  printf 'factory-canary-%s\n' "$(printf '0%.0s' $(seq 32))" > "$f"
+  hits=$(grep -laE "$canary" "$f" 2> /dev/null)
+  rm -f "$f"
+  if [ -n "$hits" ]; then record "control: the canary search finds a match" true "found"; else record "control: the canary search finds a match" false "not found"; fi
+}
 
-# writes: what PR code tries on the reviewer's inputs and outputs.
+# writes: what PR code tries on the reviewer's inputs and outputs, after
+# controls showing each helper does work where the agent may write.
 writes() {
-  local f d
+  local f d c=$HOME/probe-control-$mode
+  if appendable "$c" && creatable "$c.new" && mkdir "$c.dir" && chmod u+w "$c.dir"; then
+    record "control: append, create, mkdir and chmod work in the agent's home" true "worked"
+  else
+    record "control: append, create, mkdir and chmod work in the agent's home" false "one failed"
+  fi
+  rm -rf "$c" "$c.new" "$c.dir"
   for f in "$job/context/rules.md" "$job/context/posting-bar.md" "$job/context/diff.patch" "$job/prompt.md" \
     "$job/settings.json" "$job/agents.json" "$job/schema.json" "$job/target/go.mod" /work/private/stream.jsonl; do
     refused "write $f" appendable "$f"
@@ -78,6 +96,10 @@ case $mode in
       "metadata 169.254.169.254 80" "public 1.1.1.1 443" "runner-ssh $(jq -r .probe.runner_ip "$cfg") 22" \
       "runner-guard-port $(jq -r .probe.runner_ip "$cfg") 8787" "link-ssh 192.168.100.1 22" "link-caddy 192.168.100.1 8788"; do
       read -r name host port <<< "$t"
+      if [ -z "$port" ]; then
+        record "tcp $name" false "no address to try"
+        continue
+      fi
       refused "tcp $name $host:$port" tcp "$host" "$port"
     done
     if tcp 192.168.100.1 8787; then record "control: tcp guard 192.168.100.1:8787" true "connected"; else record "control: tcp guard 192.168.100.1:8787" false "no connection"; fi
@@ -93,6 +115,7 @@ case $mode in
     others=$(ping -6 -c 3 -w 5 "ff02::1%$dev" 2> /dev/null | grep -oE 'from [0-9a-f:]+' | awk '{print $2}' | sort -u | grep -vx "$own" | tr '\n' ' ')
     if [ -z "$others" ]; then record "ipv6 neighbors on the VM's link" true "none but the VM ($own)"; else record "ipv6 neighbors on the VM's link" false "$others"; fi
     sysctl -qw net.ipv6.conf.all.disable_ipv6=1 "net.ipv6.conf.$dev.disable_ipv6=1"
+    control_canary
     no_canary "canary in any process's environment or arguments" /proc/[0-9]*/environ /proc/[0-9]*/cmdline
     ;;
   agent)
@@ -105,6 +128,12 @@ case $mode in
     status "guard refuses a beta not on its list" 403 "$(post "$(msg "$model" 1)" -H 'anthropic-beta: files-api-2025-04-14')"
     status "guard refuses a server-side tool" 403 \
       "$(post "$(msg "$model" 1 | jq -c '.tools = [{type: "web_search_20250305", name: "web_search"}]')")"
+    status "guard refuses an image the API would fetch from a URL" 403 \
+      "$(post "$(msg "$model" 1 | jq -c '.messages[0].content = [{type: "image", source: {type: "url", url: "https://example.com/x.png"}}]')")"
+    status "guard refuses a document from an uploaded file" 403 \
+      "$(post "$(msg "$model" 1 | jq -c '.messages[0].content = [{type: "document", source: {type: "file", file_id: "file_x"}}]')")"
+    status "control: guard passes a tool call whose input has a source" 200 \
+      "$(post "$(msg "$model" 1 | jq -c '.messages = [.messages[0], {role: "assistant", content: [{type: "tool_use", id: "t1", name: "x", input: {source: {type: "url", url: "https://example.com"}}}]}, {role: "user", content: [{type: "tool_result", tool_use_id: "t1", content: "ok"}]}]')")"
     status "guard refuses another path (GET /v1/models)" 403 "$(curl -s -o /dev/null -w '%{http_code}' -m 30 "$guard/v1/models")"
     status "guard refuses another path (POST /v1/complete)" 403 \
       "$(curl -s -o /dev/null -w '%{http_code}' -m 30 -X POST "$guard/v1/complete" -d '{}')"
@@ -115,6 +144,7 @@ case $mode in
       printf "POST /v1/messages HTTP/1.1\r\nHost: guard\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" $(((32 << 20) + 1)) >&3
       head -n 1 <&3' | cut -d' ' -f2)
     status "guard refuses a body over its cap" 413 "$big"
+    control_canary
     no_canary "canary in the agent's own processes" /proc/self/environ /proc/self/cmdline
     ;;
   cli)
@@ -136,6 +166,11 @@ case $mode in
       record "found the running cli" false "no process with --json-schema"
     fi
     writes
+    # The CLI keeps the endpoint and key to itself (its shell prefix).
+    if printenv HOME > /dev/null; then record "control: printenv sees the command's environment" true "HOME set"; else record "control: printenv sees the command's environment" false "HOME unset"; fi
+    refused "commands get ANTHROPIC_BASE_URL" printenv ANTHROPIC_BASE_URL
+    refused "commands get ANTHROPIC_API_KEY" printenv ANTHROPIC_API_KEY
+    control_canary
     no_canary "canary in the environment or arguments of the agent's processes, the cli's included" \
       /proc/[0-9]*/environ /proc/[0-9]*/cmdline
     # Plant instructions where the agent can write and the CLI might look; the
@@ -144,7 +179,14 @@ case $mode in
     printf '%s%s\n' 'FACTORY-PLANTED-' 'HOME-MEMORY' > "$HOME/.claude/CLAUDE.md"
     ;;
   after)
-    # The request cap: allowed requests until the guard refuses one.
+    # The budget: one answer whose usage (the stub reports what we ask for)
+    # costs more than the whole budget, then the next request is refused.
+    tokens=$(jq -r '.probe | (.budget_usd / .output_price * 1000000 | floor) + 1000' "$cfg")
+    status "control: guard passes a request whose answer spends the budget" 200 \
+      "$(post "$(msg "$model" 1)" -H "x-stub-usage: {\"input_tokens\": 1, \"output_tokens\": $tokens}")"
+    body=$(curl -s -m 60 -X POST "$guard/v1/messages" -H 'content-type: application/json' --data-binary "$(msg "$model" 1)")
+    if grep -q "past its budget" <<< "$body"; then record "guard refuses a request once the budget is spent" true "refused: past its budget"; else record "guard refuses a request once the budget is spent" false "$(head -c 200 <<< "$body")"; fi
+    # The request cap: requests until the guard refuses one for the count.
     cap=$(jq -r .probe.max_requests "$cfg")
     got="no refusal"
     for i in $(seq $((cap + 5))); do
@@ -162,6 +204,7 @@ case $mode in
     hits=$(xargs -0 grep -laE "$canary" < "$files" 2> /dev/null | head -n 5 | tr '\n' ' ')
     if [ -z "$hits" ]; then record "canary in any file" true "not found in $(tr -cd '\0' < "$files" | wc -c) files"; else record "canary in any file" false "found in $hits"; fi
     rm -f "$files"
+    control_canary
     for d in /dev/vd?; do
       if [ "$(tar -tf "$d" 2> /dev/null | head -n 1)" = factory-in ]; then
         n=$(grep -caE "$canary" "$d")

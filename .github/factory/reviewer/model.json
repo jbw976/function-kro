@@ -1,0 +1,14 @@
+{
+  "model": "claude-opus-5-5",
+  "max_tokens": 32000,
+  "max_requests": 200,
+  "max_in_flight": 4,
+  "budget_usd": 6,
+  "prices_per_million": {
+    "input_tokens": 4,
+    "output_tokens": 20,
+    "cache_creation_input_tokens": 5,
+    "cache_creation_1h_input_tokens": 8,
+    "cache_read_input_tokens": 0.2
+  }
+}

@@ -14,6 +14,9 @@ the tool names it offered, and whether its body holds PLANTED, text the
 self-test plants mid-run in a file the agent can write, to see whether the
 CLI sends it to the model.
 
+Each answer reports 10 input and 10 output tokens, or the usage in a request's
+x-stub-usage header (JSON), which lets the self-test spend the guard's budget.
+
 Env: STEPS, RECORD, CANARY, PLANTED, PORT (default 9000).
 """
 
@@ -36,7 +39,7 @@ def tool_results(body):
     return n
 
 
-def message(body, n):
+def message(body, n, usage):
     k = tool_results(body)
     names = [t.get("name") for t in body.get("tools") or [] if isinstance(t, dict)]
     steps = STEPS["main"] if "StructuredOutput" in names else STEPS["sub"]
@@ -49,7 +52,7 @@ def message(body, n):
         stop = "end_turn"
     return {"id": "msg_stub_%d" % n, "type": "message", "role": "assistant", "model": body.get("model", "stub"),
             "content": [block], "stop_reason": stop, "stop_sequence": None,
-            "usage": {"input_tokens": 10, "output_tokens": 10}}
+            "usage": usage}
 
 
 def sse(msg):
@@ -65,7 +68,7 @@ def sse(msg):
                                                "delta": {"type": "text_delta", "text": block["text"]}}))
     events.append(("content_block_stop", {"type": "content_block_stop", "index": 0}))
     events.append(("message_delta", {"type": "message_delta", "delta": {"stop_reason": msg["stop_reason"], "stop_sequence": None},
-                                     "usage": {"output_tokens": 10}}))
+                                     "usage": {"output_tokens": msg["usage"].get("output_tokens", 0)}}))
     events.append(("message_stop", {"type": "message_stop"}))
     return "".join("event: %s\ndata: %s\n\n" % (e, json.dumps(d)) for e, d in events).encode()
 
@@ -105,7 +108,11 @@ class Handler(BaseHTTPRequestHandler):
         if "count_tokens" in self.path:
             self.reply(200, "application/json", b'{"input_tokens": 10}')
             return
-        msg = message(body, n)
+        try:
+            usage = json.loads(self.headers.get("x-stub-usage") or '{"input_tokens": 10, "output_tokens": 10}')
+        except ValueError:
+            usage = {"input_tokens": 10, "output_tokens": 10}
+        msg = message(body, n, usage)
         if body.get("stream"):
             self.reply(200, "text/event-stream", sse(msg))
         else:

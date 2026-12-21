@@ -1,7 +1,7 @@
 # run-job <job-dir> <out-dir>: the VM's one job, run as root by the VM's
 # service once it has unpacked what the runner sent.
 #
-#   in:  <job-dir>/job.json       {role: review | selftest, model, timeout_minutes, base_url}
+#   in:  <job-dir>/job.json       {role: review | selftest, model, max_tokens, timeout_minutes, base_url}
 #        <job-dir>/target/        the checkout to review, with its .git
 #        <job-dir>/context/       what the reviewers read: rules, posting bar, calibration, pr.md, diff.patch
 #        <job-dir>/prompt.md, agents.json, settings.json, schema.json
@@ -19,13 +19,15 @@
 # runner prints to a public log: never the transcript.
 #
 # Runs under writeShellApplication (errexit, nounset, pipefail). Env from the
-# image: AGENT_CLI, AGENT_PATH (the agent's tools), COMMANDS_JQ.
+# image: AGENT_CLI, AGENT_PATH (the agent's tools), COMMANDS_JQ, COMMAND_ENV
+# (the shell prefix for the CLI's Bash commands).
 
 job=$1
 out=$2
 private=/work/private
 role=$(jq -r .role "$job/job.json")
 model=$(jq -r .model "$job/job.json")
+max_tokens=$(jq -r .max_tokens "$job/job.json")
 timeout_minutes=$(jq -r .timeout_minutes "$job/job.json")
 base_url=$(jq -r .base_url "$job/job.json")
 
@@ -41,11 +43,12 @@ mount --bind /work/tmp /tmp
 # as_agent <command...> runs a command as the agent user in the checkout,
 # with the environment the reviewer's commands get. The VM has no network but
 # the model guard, so Go never fetches: everything is in the module cache.
+# cgo is on, with the image's gcc, so go test -race works.
 as_agent() {
   runuser -u agent -- env -i -C "$job/target" HOME=/work/home TMPDIR=/tmp LANG=C.UTF-8 \
     PATH="$AGENT_PATH:$job/go/bin:$job/bin" \
     GOMODCACHE=/work/gomodcache GOCACHE=/work/gocache GOFLAGS=-modcacherw GOPROXY=off GOTOOLCHAIN=local \
-    GOTELEMETRY=off CGO_ENABLED=0 "$@"
+    GOTELEMETRY=off CGO_ENABLED=1 "$@"
 }
 
 # probe <mode> runs the self-test's probe (selftest only) and keeps its JSON.
@@ -86,9 +89,12 @@ fi
 
 # The review's flags as the review job passed them to base-action, plus what
 # the VM needs: every model alias points at the one model the guard allows,
-# the key is a placeholder that Caddy replaces on the runner, and nothing can
-# keep the CLI calling the model after its answer (no wakeups, cron or
-# background tasks, which base-action never waited for either).
+# max_tokens stays under the guard's cap, the key is a placeholder that Caddy
+# replaces on the runner, and nothing can keep the CLI calling the model after
+# its answer (no wakeups, cron or background tasks, which base-action never
+# waited for either). The commands the reviewers run get neither the
+# endpoint nor the key (COMMAND_ENV), so a test that calls the model when it
+# finds a key stays off; anything that tries anyway meets the guard's budget.
 cli_rc=0
 start=$(date +%s)
 if [ "$check" = pass ]; then
@@ -96,6 +102,7 @@ if [ "$check" = pass ]; then
     ANTHROPIC_BASE_URL="$base_url" ANTHROPIC_API_KEY=placeholder-the-proxy-adds-the-key \
     ANTHROPIC_DEFAULT_HAIKU_MODEL="$model" ANTHROPIC_DEFAULT_SONNET_MODEL="$model" \
     ANTHROPIC_DEFAULT_OPUS_MODEL="$model" ANTHROPIC_SMALL_FAST_MODEL="$model" CLAUDE_CODE_SUBAGENT_MODEL="$model" \
+    CLAUDE_CODE_MAX_OUTPUT_TOKENS="$max_tokens" CLAUDE_CODE_SHELL_PREFIX="$COMMAND_ENV" \
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1 \
     BASH_DEFAULT_TIMEOUT_MS=600000 BASH_MAX_TIMEOUT_MS=1200000 \
     "$AGENT_CLI" -p --output-format stream-json --verbose \
@@ -123,21 +130,23 @@ if [ "$role" = selftest ]; then
 fi
 
 # The first result is the answer, as base-action takes it. A line that isn't
-# JSON is skipped rather than ending the read.
+# JSON is skipped rather than ending the read. It goes through a file, since
+# a big answer is over the kernel's limit for one argument.
 touch "$private/stream.jsonl"
 events() { jq -nR '[inputs | fromjson? | select(type == "object")]' "$private/stream.jsonl"; }
-result=$(events | jq -c 'map(select(.type == "result")) | first // {}')
+events | jq -c 'map(select(.type == "result")) | first // {}' > "$private/result.json"
 # The counts are for the ledger, so failing to count leaves them out rather
 # than losing the result.
 commands=$(events | jq -c -f "$COMMANDS_JQ" || echo null)
-jq -n --argjson r "$result" --arg check "$check" --argjson rc "$cli_rc" --argjson secs "$cli_seconds" \
-  --argjson commands "$commands" '
+jq -n --slurpfile result "$private/result.json" --arg check "$check" --argjson rc "$cli_rc" \
+  --argjson secs "$cli_seconds" --argjson commands "$commands" '
+  $result[0] as $r |
   ($r.subtype == "success" and $r.is_error == false and ($r.structured_output | type) == "object") as $ok |
   {conclusion: (if $ok then "success" else "failure" end), subtype: ($r.subtype // "missing"),
    is_error: $r.is_error, total_cost_usd: $r.total_cost_usd, duration_ms: $r.duration_ms, num_turns: $r.num_turns,
    check: $check, cli_exit: $rc, cli_seconds: $secs, commands: $commands}' > "$out/cost.json"
 if jq -e '.conclusion == "success"' "$out/cost.json" > /dev/null; then
-  jq -c .structured_output <<< "$result" > "$out/findings.json"
+  jq -c .structured_output "$private/result.json" > "$out/findings.json"
 fi
 cat "$out/cost.json"
 

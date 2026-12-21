@@ -29,11 +29,6 @@ on:
 
 permissions: {}
 
-env:
-  # The reviewer's model, the only one the model guard lets through; report
-  # records it in the ledger.
-  REVIEW_MODEL: claude-opus-5-5
-
 jobs:
   find:
     if: >-
@@ -206,12 +201,17 @@ jobs:
           # Lint runs only in the VM, so there's nothing here to cache.
           skip-cache: true
 
+      # The VM has no network, so its module cache holds the head's and the
+      # base's whole module graphs. Accepted risk (D21), revisited in the
+      # Flood phase: a reviewer can't look up module versions (go list -m
+      # -versions) or fetch one outside those graphs, which on the plain
+      # runner it could; prompt.md tells it so.
       - name: Hand Go to the VM
         env:
           SRC: target
+          BASE: ${{ needs.find.outputs.base-sha }}
           JOB: ${{ runner.temp }}/job
           ROLE: review
-          MODEL: ${{ env.REVIEW_MODEL }}
           TIMEOUT_MINUTES: "30"
         run: bash factory/.github/factory/vm-job.sh
 
@@ -220,15 +220,13 @@ jobs:
 
       # The only step that sees the key. It ends up in the Caddy container's
       # environment, which the VM can't reach; the guard the VM talks to never
-      # has it. MAX_TOKENS is what the CLI asks for with this model.
+      # has it. The guard's model, caps and budget are in reviewer/model.json,
+      # which the self-test reads too.
       - name: Start the model proxy
         env:
           FACTORY: ${{ github.workspace }}/factory
           MODEL_UPSTREAM: https://api.anthropic.com
           MODEL_API_KEY: ${{ secrets.MODEL_API_KEY }}
-          MODEL: ${{ env.REVIEW_MODEL }}
-          MAX_TOKENS: "128000"
-          MAX_REQUESTS: "600"
         run: bash factory/.github/factory/proxy.sh
 
       # Fails when the VM couldn't run its job. A review that didn't finish

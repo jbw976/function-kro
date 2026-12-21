@@ -4,7 +4,8 @@
 # summary, and fails if any required check failed.
 #
 # Env: OUT (take-out's dir: selftest.json, cost.json), RECORD (the stub's
-# request log), GITHUB_STEP_SUMMARY.
+# request log), GITHUB_STEP_SUMMARY. Runs on the runner while the model proxy
+# is still up.
 set -euo pipefail
 
 lines=()
@@ -34,11 +35,34 @@ fi
 if [ -f "$OUT/cost.json" ]; then
   c=$(jq -r .check "$OUT/cost.json")
   if [ "$c" = pass ]; then line true "tool check as the agent user (go build, golangci-lint, git)" "$c"; else line false "tool check as the agent user (go build, golangci-lint, git)" "$c"; fi
-  read -r t tf < <(jq -r '"\(.commands.go_test // 0) \(.commands.go_test_failed // 0)"' "$OUT/cost.json")
-  if [ "$t" -ge 1 ] && [ "$tf" = 0 ]; then line true "go test through the CLI's Bash tool" "$t run, $tf failed"; else line false "go test through the CLI's Bash tool" "$t run, $tf failed"; fi
+  # steps.json runs go test three times through the CLI: the root package's
+  # tests, the same with -race, and a test that fails on purpose behind a
+  # pipe, which the counter must see from its output.
+  read -r t tf tok b bf < <(jq -r '.commands | "\(.go_test // 0) \(.go_test_failed // 0) \(.go_test_ok // 0) \(.bash // 0) \(.bash_failed // 0)"' "$OUT/cost.json")
+  if [ "$t" = 3 ] && [ "$tok" = 2 ] && [ "$tf" = 1 ]; then r=true; else r=false; fi
+  line "$r" "go test through the CLI's Bash tool: tests pass, -race works, the piped failure counts" "$t run, $tok ok, $tf failed (want 3, 2, 1)"
+  # None of them fails as a command, so the failed go test was seen from its
+  # output; and report's rule (more Bash commands than failed ones) holds.
+  if [ "$b" -ge 1 ] && [ "$bf" = 0 ]; then r=true; else r=false; fi
+  line "$r" "every Bash command through the CLI worked as a command" "$b run, $bf failed"
 else
   line false "cost.json from the VM" "missing"
 fi
+
+# Outside the VM: only loopback reaches the guard's port on the runner
+# (proxy.sh's firewall). From the runner itself, a connection to any of its
+# own addresses arrives on loopback, so this tests the rule's address match.
+mapfile -t addrs < <(ip -4 -o addr show scope global | awk '{print $4}' | cut -d/ -f1)
+if [ "${#addrs[@]}" -ge 1 ]; then line true "the runner has addresses to try" "${addrs[*]}"; else line false "the runner has addresses to try" "none"; fi
+code=$(curl -s -o /dev/null -w '%{http_code}' -m 10 http://127.0.0.1:8787/v1/models || true)
+if [ "$code" = 403 ]; then line true "control: the guard answers on 127.0.0.1:8787" "HTTP $code"; else line false "control: the guard answers on 127.0.0.1:8787" "HTTP $code"; fi
+for a in "${addrs[@]}"; do
+  if curl -s -o /dev/null -m 5 "http://$a:8787/v1/models"; then
+    line false "the guard's port on the runner's $a" "it answered"
+  else
+    line true "the guard's port on the runner's $a" "no answer"
+  fi
+done
 
 # Outside the VM: the stub got the canary key from Caddy on every request
 # that passed the guard, and never a key from the VM.

@@ -41,14 +41,17 @@
                 system = "x86_64-linux";
                 config.allowUnfreePredicate = pkg: lib.getName pkg == "claude-code";
               };
-              # The version the review job ran through base-action before the
-              # VM (2.1.345), from Anthropic's own release manifest.
+              # The agent CLI at the version and checksums in
+              # agent-cli-manifest.json, Anthropic's release manifest for
+              # 2.1.345. model-guard.py's beta list was measured against this
+              # version, so a bump needs both.
               agentCli = unstable.claude-code.override {
                 manifest = lib.importJSON ./agent-cli-manifest.json;
               };
 
               # What the reviewer's commands get. Go and golangci-lint come
-              # from the runner, at the versions verify used.
+              # from the runner, at the versions verify used. gcc is for cgo,
+              # which go test -race needs.
               agentTools = with pkgs; [
                 bash
                 coreutils
@@ -57,6 +60,7 @@
                 file
                 findutils
                 gawk
+                gcc
                 git
                 gnugrep
                 gnumake
@@ -71,6 +75,13 @@
                 util-linux
                 which
               ];
+
+              # The CLI's shell prefix: it gets each Bash command as one
+              # argument and runs it without the model endpoint and the
+              # placeholder key, which only the CLI needs.
+              commandEnv = pkgs.writeShellScript "command-env" ''
+                exec ${pkgs.coreutils}/bin/env -u ANTHROPIC_BASE_URL -u ANTHROPIC_API_KEY ${pkgs.bash}/bin/bash -c "$1"
+              '';
 
               runJob = pkgs.writeShellApplication {
                 name = "run-job";
@@ -95,6 +106,7 @@
                   # into the flake's source would point at a copy of the whole
                   # repo the VM doesn't have.
                   COMMANDS_JQ = pkgs.writeText "commands.jq" (builtins.readFile ./commands.jq);
+                  COMMAND_ENV = commandEnv;
                 };
                 text = builtins.readFile ./run-job.sh;
               };

@@ -4,18 +4,27 @@ name: Factory VM self-test
 # with a canary key and a stub model endpoint on the runner in place of the
 # real ones. From inside the VM, selftest/probe.sh shows what the VM can't
 # reach or change; from outside, check.sh shows the stub received the key
-# Caddy adds. It never sees MODEL_API_KEY.
+# Caddy adds and only loopback reaches the guard. It never sees MODEL_API_KEY.
+# The model, the guard's caps and its budget come from reviewer/model.json,
+# as in the review job.
+#
+# It runs on any change to what the review job's VM reads or runs, so a
+# change that breaks the VM shows here before a review meets it.
 on:
   push:
     branches: [factory]
     paths:
       - .github/factory/vm/**
       - .github/factory/selftest/**
+      - .github/factory/reviewer/**
       - .github/factory/vm-job.sh
       - .github/factory/vm-run.sh
       - .github/factory/proxy.sh
       - .github/factory/model-guard.py
       - .github/factory/take-out.sh
+      - .github/factory/prepare-review.sh
+      - .github/factory/versions.sh
+      - .github/workflows/copilot-checks.yml
       - .github/workflows/factory-vm-selftest.yml
   workflow_dispatch:
 
@@ -27,12 +36,6 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: read
-    env:
-      # As in copilot-checks.yml.
-      REVIEW_MODEL: claude-opus-5-5
-      MAX_TOKENS: "128000"
-      # Small, so the probes can reach it after the CLI is done.
-      MAX_REQUESTS: "60"
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -61,7 +64,6 @@ jobs:
           SRC: ${{ github.workspace }}
           JOB: ${{ runner.temp }}/job
           ROLE: selftest
-          MODEL: ${{ env.REVIEW_MODEL }}
           TIMEOUT_MINUTES: "15"
         run: bash .github/factory/vm-job.sh
 
@@ -86,7 +88,6 @@ jobs:
         env:
           FACTORY: ${{ github.workspace }}
           MODEL_UPSTREAM: http://127.0.0.1:9000
-          MODEL: ${{ env.REVIEW_MODEL }}
         run: MODEL_API_KEY=$(cat "$RUNNER_TEMP/canary") bash .github/factory/proxy.sh
 
       - name: Run the self-test in the VM
@@ -113,4 +114,5 @@ jobs:
             ${{ runner.temp }}/out/
             ${{ runner.temp }}/record.jsonl
             ${{ runner.temp }}/model-guard.log
+            ${{ runner.temp }}/model-guard-state.json
           if-no-files-found: ignore

@@ -75,6 +75,15 @@ def unfinished(d):
         return "findings.json isn't JSON"
     if not isinstance(answer, dict) or not isinstance(answer.get("findings"), list):
         return "findings.json has no findings list"
+    # Reviewers whose Bash commands all failed, or who ran none, answered
+    # from reading alone.
+    try:
+        commands = json.loads((d / "cost.json").read_text()).get("commands") or {}
+        ran, failed = commands.get("bash") or 0, commands.get("bash_failed") or 0
+    except (OSError, ValueError, AttributeError):
+        ran, failed = 0, 0
+    if not (isinstance(ran, int) and isinstance(failed, int) and ran > failed):
+        return "no Bash command worked in the VM"
     return None
 
 

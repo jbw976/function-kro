@@ -8,6 +8,10 @@ name: factory checks
 #
 #   find -> started -> verify -> verified -> review -> report -> settle
 #
+# When both rows end green, report also marks the PR ready for review,
+# requests a review from whoever applied the issue's type label, and tells
+# them in one comment (ready.sh), once per head commit.
+#
 # started, verified and report post the statuses (post-status.sh,
 # copilot-report.sh), so each row is pending with a link to this run from the
 # moment find knows the PR's head. settle then turns any row this run left
@@ -58,6 +62,7 @@ jobs:
       head-sha: ${{ steps.find.outputs.head-sha }}
       head-ref: ${{ steps.find.outputs.head-ref }}
       base-sha: ${{ steps.find.outputs.base-sha }}
+      setter: ${{ steps.find.outputs.setter }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -420,6 +425,21 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           OUT: ${{ runner.temp }}/report
         run: bash .github/factory/copilot-report.sh
+
+      # Both rows green: out of draft, a review requested from whoever
+      # approved the task (applied its type label), and one comment telling
+      # them, once per head. Its own step, after the statuses and allowed to
+      # fail, so nothing here can change a row.
+      - name: Hand the PR to its maintainer
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ needs.find.outputs.pr }}
+          HEAD_SHA: ${{ needs.find.outputs.head-sha }}
+          REVIEWER: ${{ needs.find.outputs.setter }}
+          STATUSES: ${{ runner.temp }}/report
+        run: bash .github/factory/ready.sh
 
       # Report writes the ledger before posting the check run, so a failed
       # post still leaves it here.

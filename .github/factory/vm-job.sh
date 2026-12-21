@@ -10,9 +10,12 @@
 #
 # What runs here on the PR's files, and why none of it executes PR code:
 # `go mod download all` reads a copy of go.mod and go.sum (so the checkout's
-# go.sum can't change), fetches modules from the Go proxy checked against
-# go.sum and the checksum database, and builds or runs nothing; verify fills
-# its cache the same way. The base's go.mod and go.sum come from git, as
+# go.sum can't change), fetches modules checked against go.sum and the
+# checksum database, and builds or runs nothing; verify fills its cache the
+# same way. Fetching is from the Go proxy, or, for a module the proxy doesn't
+# have, from its own host with git (GOPROXY's default "direct"), so a
+# require line can point git at a host of the PR's choosing; git fetches
+# there and runs nothing from it. The base's go.mod and go.sum come from git, as
 # prepare-review.sh's diff does. The toolchain is the one verify passed the PR
 # with (GOTOOLCHAIN=local, version from the base commit's CI), and the PR
 # can't point Go elsewhere: verify rejects go.work and lets a go.mod change

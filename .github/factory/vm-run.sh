@@ -7,7 +7,11 @@
 # Env: FACTORY (factory checkout), JOB, OUT, VM_TIMEOUT_MINUTES, RUNNER_TEMP.
 #
 # The proxy must already be up (proxy.sh). This script never sees the key.
+# The VM runs as factory-vmm, a user with no sudo, no docker and no way to
+# read the key or reach Caddy, so a way out of the VM lands there.
 set -euo pipefail
+
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin factory-vmm
 
 # KVM: modelplane's udev rule, with --settle so the check doesn't race it.
 echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules > /dev/null
@@ -24,7 +28,7 @@ fi
 # any private range, and on the runner itself it reaches the model guard's
 # port and nothing else. proxy.sh already drops that port on every other
 # interface.
-sudo ip tuntap add vm0 mode tap user "$USER"
+sudo ip tuntap add vm0 mode tap user factory-vmm
 sudo ip addr add 192.168.100.1/30 dev vm0
 sudo sysctl -qw net.ipv6.conf.vm0.disable_ipv6=1
 sudo ip link set vm0 up
@@ -37,13 +41,18 @@ echo "::group::nix build the VM"
 nix build "$FACTORY/.github/factory/vm#nixosConfigurations.agent.config.microvm.declaredRunner" -o "$RUNNER_TEMP/vmrun"
 echo "::endgroup::"
 
-# The VM's service finds the job disk by its first member, factory-in.
-vmdir=$RUNNER_TEMP/vm
-mkdir -p "$vmdir"
+# The VM's service finds the job disk by its first member, factory-in. The
+# job disk stays the runner's and read-only to factory-vmm; the directory,
+# where Firecracker makes its work disk and socket, and the out disk are
+# factory-vmm's.
+vmdir=/var/lib/factory-vm
+sudo install -d -m 755 -o "$USER" "$vmdir"
 touch "$JOB/factory-in"
 find "$JOB" -mindepth 1 -maxdepth 1 ! -name factory-in -printf '%f\0' | tar -cf "$vmdir/in.tar" -C "$JOB" factory-in --null -T -
 truncate -s 1G "$vmdir/out.tar"
+sudo chown factory-vmm "$vmdir" "$vmdir/out.tar"
 echo "job disk: $(du -h "$vmdir/in.tar" | cut -f1)"
+microvm_run=$(readlink -f "$RUNNER_TEMP/vmrun")/bin/microvm-run
 
 # Everything from the VM prints with workflow commands stopped, under a token
 # the VM never sees, so nothing it prints acts on this run. Firecracker logs
@@ -52,13 +61,14 @@ stop=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
 echo "::group::VM console"
 echo "::stop-commands::${stop}"
 rc=0
-(cd "$vmdir" && timeout "${VM_TIMEOUT_MINUTES}m" "$RUNNER_TEMP/vmrun/bin/microvm-run" < /dev/null 2>&1) \
+(sudo -u factory-vmm env -C "$vmdir" timeout "${VM_TIMEOUT_MINUTES}m" "$microvm_run" < /dev/null 2>&1) \
   | grep --line-buffered -v MissingAddressRange || rc=$?
 echo "::${stop}::"
 echo "::endgroup::"
 echo "VM exited (pipeline status ${rc})"
 
 bash "$FACTORY/.github/factory/take-out.sh" "$vmdir/out.tar" "$OUT"
+cp /var/lib/factory-guard/state.json "$RUNNER_TEMP/model-guard-state.json"
 
 echo "::group::model guard log"
 echo "::stop-commands::${stop}"
@@ -73,6 +83,7 @@ fi
 # What the guard forwarded and what the answers cost at list prices, from
 # its state file, which only the guard writes, next to the CLI's own counters.
 jq --slurpfile g "$RUNNER_TEMP/model-guard-state.json" \
-  '.model_requests = $g[0].forwarded | .model_spent_usd = $g[0].spent_usd' "$OUT/cost.json" > "$OUT/cost.tmp"
+  '.model_requests = $g[0].forwarded | .model_count_tokens = $g[0].count_tokens | .model_spent_usd = $g[0].spent_usd' \
+  "$OUT/cost.json" > "$OUT/cost.tmp"
 mv "$OUT/cost.tmp" "$OUT/cost.json"
 jq . "$OUT/cost.json"

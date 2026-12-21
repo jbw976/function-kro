@@ -9,25 +9,33 @@ which subagents aren't. Once its list is used up, or for a request without
 tools, it answers "done".
 
 Each request adds one line to RECORD: whether its x-api-key was CANARY (the
-key itself is never written), its anthropic-beta values, model, max_tokens,
-the tool names it offered, and whether its body holds PLANTED, text the
+key itself is never written), its anthropic-beta values, top-level fields,
+model, max_tokens, the tool names it offered, which of the reviewer's
+subagents its body names, whether it holds the reviewer's prompt (with the
+context dir's path filled in), and whether it holds PLANTED, text the
 self-test plants mid-run in a file the agent can write, to see whether the
 CLI sends it to the model.
 
 Each answer reports 10 input and 10 output tokens, or the usage in a request's
 x-stub-usage header (JSON), which lets the self-test spend the guard's budget.
+A streamed answer reports the input side and 1 output token in message_start
+and the output count in message_delta, as the API does. x-stub-delay (seconds)
+holds back everything after message_start, or a whole unstreamed answer, so
+the self-test can hang up before the usage arrives.
 
 Env: STEPS, RECORD, CANARY, PLANTED, PORT (default 9000).
 """
 
 import json
 import os
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 STEPS = json.load(open(os.environ["STEPS"]))
 RECORD = os.environ["RECORD"]
 CANARY = os.environ["CANARY"]
 PLANTED = os.environ.get("PLANTED", "")
+AGENTS = ("review-correctness", "review-contract", "review-craft")
 
 
 def tool_results(body):
@@ -56,7 +64,10 @@ def message(body, n, usage):
 
 
 def sse(msg):
-    events = [("message_start", {"type": "message_start", "message": dict(msg, content=[], stop_reason=None)})]
+    """The answer as an event stream, split after message_start."""
+    start = dict(msg, content=[], stop_reason=None, usage=dict(msg["usage"], output_tokens=1))
+    first = "event: message_start\ndata: %s\n\n" % json.dumps({"type": "message_start", "message": start})
+    events = []
     block = msg["content"][0]
     if block["type"] == "tool_use":
         events.append(("content_block_start", {"type": "content_block_start", "index": 0, "content_block": dict(block, input={})}))
@@ -70,7 +81,7 @@ def sse(msg):
     events.append(("message_delta", {"type": "message_delta", "delta": {"stop_reason": msg["stop_reason"], "stop_sequence": None},
                                      "usage": {"output_tokens": msg["usage"].get("output_tokens", 0)}}))
     events.append(("message_stop", {"type": "message_stop"}))
-    return "".join("event: %s\ndata: %s\n\n" % (e, json.dumps(d)) for e, d in events).encode()
+    return first.encode(), "".join("event: %s\ndata: %s\n\n" % (e, json.dumps(d)) for e, d in events).encode()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -100,6 +111,8 @@ class Handler(BaseHTTPRequestHandler):
         betas = sorted({b.strip() for h in self.headers.get_all("anthropic-beta") or [] for b in h.split(",") if b.strip()})
         rec = {"n": n, "path": self.path, "key_ok": self.headers.get("x-api-key") == CANARY,
                "authorization": self.headers.get("authorization") is not None, "betas": betas,
+               "keys": sorted(body), "agents": [a for a in AGENTS if a.encode() in raw],
+               "prompt": b"`/work/job/context`" in raw and b"CONTEXT_DIR" not in raw,
                "model": body.get("model"), "max_tokens": body.get("max_tokens"), "stream": body.get("stream"),
                "tools": [t.get("name") for t in body.get("tools") or [] if isinstance(t, dict)],
                "tool_results": tool_results(body), "planted": bool(PLANTED) and PLANTED.encode() in raw}
@@ -112,11 +125,26 @@ class Handler(BaseHTTPRequestHandler):
             usage = json.loads(self.headers.get("x-stub-usage") or '{"input_tokens": 10, "output_tokens": 10}')
         except ValueError:
             usage = {"input_tokens": 10, "output_tokens": 10}
+        delay = float(self.headers.get("x-stub-delay") or 0)
         msg = message(body, n, usage)
-        if body.get("stream"):
-            self.reply(200, "text/event-stream", sse(msg))
-        else:
-            self.reply(200, "application/json", json.dumps(msg).encode())
+        try:
+            if body.get("stream"):
+                first, rest = sse(msg)
+                self.send_response(200)
+                self.send_header("content-type", "text/event-stream")
+                self.send_header("content-length", str(len(first) + len(rest)))
+                self.end_headers()
+                self.wfile.write(first)
+                self.wfile.flush()
+                time.sleep(delay)
+                self.wfile.write(rest)
+            else:
+                time.sleep(delay)
+                self.reply(200, "application/json", json.dumps(msg).encode())
+        except OSError:
+            # The guard hung up: what the self-test checks is that it doesn't.
+            with open(RECORD, "a") as f:
+                f.write(json.dumps({"n": n, "guard_hung_up": True}) + "\n")
 
 
 ThreadingHTTPServer(("127.0.0.1", int(os.environ.get("PORT", "9000"))), Handler).serve_forever()

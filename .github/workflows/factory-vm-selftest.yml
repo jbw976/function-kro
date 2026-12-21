@@ -2,11 +2,14 @@ name: Factory VM self-test
 
 # Runs the reviewer's VM the way the review job in copilot-checks.yml does,
 # with a canary key and a stub model endpoint on the runner in place of the
-# real ones. From inside the VM, selftest/probe.sh shows what the VM can't
-# reach or change; from outside, check.sh shows the stub received the key
-# Caddy adds and only loopback reaches the guard. It never sees MODEL_API_KEY.
-# The model, the guard's caps and its budget come from reviewer/model.json,
-# as in the review job.
+# real ones, and factory's own last commit standing in for a Copilot PR, put
+# through prepare-review.sh and vm-job.sh (base fill included) as in a review.
+# From inside the VM, selftest/probe.sh shows what the VM can't reach or
+# change and that the reviewer's context is there; from outside, check.sh
+# shows the stub received the key Caddy adds, only loopback reaches the
+# guard, and the guard and the VM ran as users that can't reach the key. It
+# never sees MODEL_API_KEY. The model, the guard's caps and its budget come
+# from reviewer/model.json, as in the review job.
 #
 # It runs on any change to what the review job's VM reads or runs, so a
 # change that breaks the VM shows here before a review meets it.
@@ -37,41 +40,58 @@ jobs:
     permissions:
       contents: read
     steps:
+      # factory/ and target/ as in the review job; depth 2 for the stand-in
+      # PR's base.
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          path: factory
+          fetch-depth: 2
           persist-credentials: false
 
-      - name: Read the Go and lint versions
-        id: versions
-        run: bash .github/factory/versions.sh .github/workflows/ci.yml >> "$GITHUB_OUTPUT"
+      - name: Stand in for a Copilot PR
+        id: pr
+        run: bash factory/.github/factory/selftest/stand-in.sh
+
+      - name: Prepare the context
+        id: prep
+        env:
+          GH_TOKEN: unused
+          REPO: ${{ github.repository }}
+          PR: "0"
+          BASE_SHA: ${{ steps.pr.outputs.base }}
+          HEAD_SHA: ${{ steps.pr.outputs.head }}
+          TASK: ${{ runner.temp }}/stand-in/task.md
+          JOB: ${{ runner.temp }}/job
+        run: PATH="$RUNNER_TEMP/stand-in/bin:$PATH" bash factory/.github/factory/prepare-review.sh
 
       - name: Setup Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
-          go-version: ${{ steps.versions.outputs.go }}
+          go-version: ${{ steps.prep.outputs.go }}
           cache: false
 
       - name: Install golangci-lint
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
         with:
-          version: ${{ steps.versions.outputs.lint }}
+          version: ${{ steps.prep.outputs.lint }}
           install-only: true
           skip-cache: true
 
       - name: Hand Go to the VM
         env:
-          SRC: ${{ github.workspace }}
+          SRC: target
+          BASE: ${{ steps.pr.outputs.base }}
           JOB: ${{ runner.temp }}/job
           ROLE: selftest
           TIMEOUT_MINUTES: "15"
-        run: bash .github/factory/vm-job.sh
+        run: bash factory/.github/factory/vm-job.sh
 
-      - name: Prepare the self-test
+      - name: Prepare the probes
         env:
           JOB: ${{ runner.temp }}/job
-          FACTORY: ${{ github.workspace }}
-        run: bash .github/factory/selftest/prepare.sh
+          FACTORY: ${{ github.workspace }}/factory
+        run: bash factory/.github/factory/selftest/prepare.sh
 
       - name: Install Nix
         uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32
@@ -80,30 +100,30 @@ jobs:
       # it, and the probes look for it everywhere in the VM.
       - name: Start the stub upstream
         run: |
-          echo "sk-ant-factory-canary-$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')" > "$RUNNER_TEMP/canary"
-          STEPS=.github/factory/selftest/steps.json RECORD="$RUNNER_TEMP/record.jsonl" CANARY="$(cat "$RUNNER_TEMP/canary")" \
-            PLANTED=FACTORY-PLANTED-HOME-MEMORY nohup python3 .github/factory/selftest/stub-upstream.py > "$RUNNER_TEMP/stub.log" 2>&1 &
+          (umask 077 && echo "sk-ant-factory-canary-$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')" > "$RUNNER_TEMP/canary")
+          STEPS=factory/.github/factory/selftest/steps.json RECORD="$RUNNER_TEMP/record.jsonl" CANARY="$(cat "$RUNNER_TEMP/canary")" \
+            PLANTED=FACTORY-PLANTED-HOME-MEMORY nohup python3 factory/.github/factory/selftest/stub-upstream.py > "$RUNNER_TEMP/stub.log" 2>&1 &
 
       - name: Start the model proxy
         env:
-          FACTORY: ${{ github.workspace }}
+          FACTORY: ${{ github.workspace }}/factory
           MODEL_UPSTREAM: http://127.0.0.1:9000
-        run: MODEL_API_KEY=$(cat "$RUNNER_TEMP/canary") bash .github/factory/proxy.sh
+        run: MODEL_API_KEY=$(cat "$RUNNER_TEMP/canary") bash factory/.github/factory/proxy.sh
 
       - name: Run the self-test in the VM
         env:
-          FACTORY: ${{ github.workspace }}
+          FACTORY: ${{ github.workspace }}/factory
           JOB: ${{ runner.temp }}/job
           OUT: ${{ runner.temp }}/out
           VM_TIMEOUT_MINUTES: "30"
-        run: bash .github/factory/vm-run.sh
+        run: bash factory/.github/factory/vm-run.sh
 
       - name: Check
         if: always()
         env:
           OUT: ${{ runner.temp }}/out
           RECORD: ${{ runner.temp }}/record.jsonl
-        run: bash .github/factory/selftest/check.sh
+        run: bash factory/.github/factory/selftest/check.sh
 
       - name: Upload the results
         if: always()

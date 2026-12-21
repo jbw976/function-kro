@@ -218,10 +218,11 @@ jobs:
       - name: Install Nix
         uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32
 
-      # The only step that sees the key. It ends up in the Caddy container's
-      # environment, which the VM can't reach; the guard the VM talks to never
-      # has it. The guard's model, caps and budget are in reviewer/model.json,
-      # which the self-test reads too.
+      # The only step that sees the key. It ends up in a file only the runner
+      # user can read, mounted into the Caddy container; the guard the VM
+      # talks to and the VM itself run as users that can't read it or reach
+      # Caddy past the guard (proxy.sh, vm-run.sh). The guard's model, caps
+      # and budget are in reviewer/model.json, which the self-test reads too.
       - name: Start the model proxy
         env:
           FACTORY: ${{ github.workspace }}/factory

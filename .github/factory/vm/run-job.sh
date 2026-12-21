@@ -135,8 +135,10 @@ fi
 touch "$private/stream.jsonl"
 events() { jq -nR '[inputs | fromjson? | select(type == "object")]' "$private/stream.jsonl"; }
 events | jq -c 'map(select(.type == "result")) | first // {}' > "$private/result.json"
-# The counts are for the ledger, so failing to count leaves them out rather
-# than losing the result.
+# Report and the poster count a review only when these counts show a Bash
+# command that worked. Failing to count writes null rather than ending the
+# job, so the result and cost.json still leave the VM and the status names
+# the counter as the reason.
 commands=$(events | jq -c -f "$COMMANDS_JQ" || echo null)
 jq -n --slurpfile result "$private/result.json" --arg check "$check" --argjson rc "$cli_rc" \
   --argjson secs "$cli_seconds" --argjson commands "$commands" '

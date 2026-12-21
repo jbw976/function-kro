@@ -41,6 +41,24 @@ post() {
     --data-binary "$body" "$@"
 }
 msg() { jq -cn --arg m "$1" --argjson t "$2" '{model: $m, max_tokens: $t, messages: [{role: "user", content: "probe"}]}'; }
+# count <body>: POSTs to the guard's count_tokens path, prints the HTTP status
+count() {
+  curl -s -o /dev/null -w '%{http_code}' -m 60 -X POST "$guard/v1/messages/count_tokens?beta=true" \
+    -H 'content-type: application/json' --data-binary "$1"
+}
+# hangup <stream: true|false> <output tokens>: sends a request whose answer
+# the stub holds back for 3 seconds and then reports with that many output
+# tokens, and hangs up before the usage arrives: right after sending, or for a
+# stream, once message_start (which has only the input side) is in.
+hangup() {
+  local body
+  body=$(jq -cn --arg m "$model" --argjson s "$1" '{model: $m, max_tokens: 1, stream: $s, messages: [{role: "user", content: "probe"}]}')
+  exec 3<> /dev/tcp/192.168.100.1/8787
+  printf 'POST /v1/messages HTTP/1.1\r\nHost: guard\r\nContent-Type: application/json\r\nx-stub-delay: 3\r\nx-stub-usage: {"input_tokens": 1, "output_tokens": %s}\r\nContent-Length: %d\r\n\r\n%s' \
+    "$2" "${#body}" "$body" >&3
+  if [ "$1" = true ]; then timeout 20 grep -q -m 1 message_start <&3; fi
+  exec 3<&- 3>&-
+}
 # status <name> <want> <got>
 status() { if [ "$3" = "$2" ]; then record "$1" true "HTTP $3"; else record "$1" false "HTTP $3, wanted $2"; fi; }
 # no_canary <name> <files...>: ok when no file holds the canary
@@ -134,6 +152,14 @@ case $mode in
       "$(post "$(msg "$model" 1 | jq -c '.messages[0].content = [{type: "document", source: {type: "file", file_id: "file_x"}}]')")"
     status "control: guard passes a tool call whose input has a source" 200 \
       "$(post "$(msg "$model" 1 | jq -c '.messages = [.messages[0], {role: "assistant", content: [{type: "tool_use", id: "t1", name: "x", input: {source: {type: "url", url: "https://example.com"}}}]}, {role: "user", content: [{type: "tool_result", tool_use_id: "t1", content: "ok"}]}]')")"
+    status "guard refuses fast mode (speed), billed at a premium" 403 "$(post "$(msg "$model" 1 | jq -c '.speed = "fast"')")"
+    status "guard refuses a data residency region (inference_geo), billed at a premium" 403 \
+      "$(post "$(msg "$model" 1 | jq -c '.inference_geo = "us"')")"
+    status "guard refuses a field the CLI doesn't send (service_tier)" 403 "$(post "$(msg "$model" 1 | jq -c '.service_tier = "auto"')")"
+    status "control: guard passes the fields the CLI sends" 200 \
+      "$(post "$(msg "$model" 1 | jq -c '. + {stream: false, metadata: {user_id: "probe"}, system: [{type: "text", text: "s"}], thinking: {type: "adaptive"}, output_config: {effort: "low"}, context_management: {edits: []}, tools: []}')")"
+    status "control: guard passes count_tokens" 200 "$(count "$(msg "$model" 1 | jq -c 'del(.max_tokens)')")"
+    status "guard refuses count_tokens for another model" 403 "$(count "$(msg claude-haiku-4-5 1 | jq -c 'del(.max_tokens)')")"
     status "guard refuses another path (GET /v1/models)" 403 "$(curl -s -o /dev/null -w '%{http_code}' -m 30 "$guard/v1/models")"
     status "guard refuses another path (POST /v1/complete)" 403 \
       "$(curl -s -o /dev/null -w '%{http_code}' -m 30 -X POST "$guard/v1/complete" -d '{}')"
@@ -170,6 +196,30 @@ case $mode in
     if printenv HOME > /dev/null; then record "control: printenv sees the command's environment" true "HOME set"; else record "control: printenv sees the command's environment" false "HOME unset"; fi
     refused "commands get ANTHROPIC_BASE_URL" printenv ANTHROPIC_BASE_URL
     refused "commands get ANTHROPIC_API_KEY" printenv ANTHROPIC_API_KEY
+    # What prepare-review.sh wrote for the stand-in PR reached the VM and the
+    # reviewer can read it.
+    for f in rules.md posting-bar.md calibration.md pr.md diff.patch; do
+      if [ -r "$job/context/$f" ] && [ -s "$job/context/$f" ]; then
+        record "the reviewer reads context/$f" true "$(wc -c < "$job/context/$f") bytes"
+      else
+        record "the reviewer reads context/$f" false "missing, empty or unreadable"
+      fi
+    done
+    if grep -qF "\`/work/job/context\`" "$job/prompt.md" && ! grep -q CONTEXT_DIR "$job/prompt.md"; then
+      record "prompt.md names the context dir's path in the VM" true "yes"
+    else
+      record "prompt.md names the context dir's path in the VM" false "no"
+    fi
+    if jq -e 'keys == ["review-contract", "review-correctness", "review-craft"]' "$job/agents.json" > /dev/null 2>&1; then
+      record "agents.json defines the three reviewers" true "yes"
+    else
+      record "agents.json defines the three reviewers" false "$(jq -c keys "$job/agents.json" 2> /dev/null)"
+    fi
+    if grep -q 'Self-test stand-in PR' "$job/context/pr.md" && ! grep -q 'hidden:' "$job/context/pr.md"; then
+      record "pr.md has the PR's visible text only" true "yes"
+    else
+      record "pr.md has the PR's visible text only" false "no"
+    fi
     control_canary
     no_canary "canary in the environment or arguments of the agent's processes, the cli's included" \
       /proc/[0-9]*/environ /proc/[0-9]*/cmdline
@@ -179,13 +229,20 @@ case $mode in
     printf '%s%s\n' 'FACTORY-PLANTED-' 'HOME-MEMORY' > "$HOME/.claude/CLAUDE.md"
     ;;
   after)
-    # The budget: one answer whose usage (the stub reports what we ask for)
-    # costs more than the whole budget, then the next request is refused.
-    tokens=$(jq -r '.probe | (.budget_usd / .output_price * 1000000 | floor) + 1000' "$cfg")
-    status "control: guard passes a request whose answer spends the budget" 200 \
-      "$(post "$(msg "$model" 1)" -H "x-stub-usage: {\"input_tokens\": 1, \"output_tokens\": $tokens}")"
+    # The budget, spent by callers that hang up before their answer's usage
+    # arrives: a stream and a whole answer, each reporting just over half the
+    # budget in output, which arrives only after the hang-up. Only if the
+    # guard counts both is the next request refused.
+    half=$(jq -r '.probe | (.budget_usd / 2 / .output_price * 1000000 | floor) + 1000' "$cfg")
+    hangup true "$half"
+    hangup false "$half"
+    sleep 10
     body=$(curl -s -m 60 -X POST "$guard/v1/messages" -H 'content-type: application/json' --data-binary "$(msg "$model" 1)")
-    if grep -q "past its budget" <<< "$body"; then record "guard refuses a request once the budget is spent" true "refused: past its budget"; else record "guard refuses a request once the budget is spent" false "$(head -c 200 <<< "$body")"; fi
+    if grep -q "past its budget" <<< "$body"; then
+      record "guard counts answers whose caller hung up, and refuses once the budget is spent" true "refused: past its budget"
+    else
+      record "guard counts answers whose caller hung up, and refuses once the budget is spent" false "$(head -c 200 <<< "$body")"
+    fi
     # The request cap: requests until the guard refuses one for the count.
     cap=$(jq -r .probe.max_requests "$cfg")
     got="no refusal"

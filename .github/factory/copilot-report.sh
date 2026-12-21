@@ -30,8 +30,9 @@ if [ -f "${REVIEW:-}/meta.json" ]; then
   # isn't the shape we asked for counts as a review that didn't finish. So
   # does one whose reviewers ran no Bash command that worked (counted in the
   # VM from the CLI's stream): they answered from reading alone, which is
-  # what a VM whose commands all fail looks like. post-review.py applies the
-  # same two rules.
+  # what a VM whose commands all fail looks like. Without counts (the VM's
+  # counter failed, or no cost.json) we can't tell, so the review doesn't
+  # count either, under its own reason. post-review.py applies the same rules.
   finished=false
   why=null
   cost='{}'
@@ -40,6 +41,8 @@ if [ -f "${REVIEW:-}/meta.json" ]; then
     if jq -e '((.commands.bash // 0) | numbers) as $b | ((.commands.bash_failed // 0) | numbers) as $f | $b > $f' <<< "$cost" > /dev/null; then
       finished=true
       findings=$f
+    elif jq -e '(.commands | type) != "object"' <<< "$cost" > /dev/null; then
+      why='"couldn'"'"'t count the reviewer'"'"'s commands"'
     else
       why='"no Bash command worked in the VM"'
     fi
@@ -53,7 +56,7 @@ if [ -f "${REVIEW:-}/meta.json" ]; then
   review=$(jq -cn --argjson finished "$finished" --argjson why "$why" --argjson c "$cost" --argjson on_pr "$on_pr" \
     --arg model "$model" --arg job "${REVIEW_RESULT:-unknown}" \
     '{job: $job, finished: $finished, why: $why, on_pr: $on_pr, model: $model}
-     + ($c | {conclusion, num_turns, total_cost_usd, duration_ms, model_requests, model_spent_usd, check, commands})')
+     + ($c | {conclusion, num_turns, total_cost_usd, duration_ms, model_requests, model_count_tokens, model_spent_usd, check, commands})')
 fi
 jq -n --arg pr "$PR" --arg issue "$ISSUE" --arg sha "$HEAD_SHA" --arg run "$RUN_URL" \
   --argjson verify "$verdict" --argjson review "$review" --argjson findings "$findings" '

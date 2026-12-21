@@ -4,26 +4,39 @@ key-holding Caddy proxy on 127.0.0.1:8788 and streams the answer back.
 The CLI's own limits (--max-budget-usd) are counted inside the VM, so they
 bind only the CLI, and any process in the VM can send requests here. So this
 guard limits what any request can ask for and what a job can spend: only POST
-/v1/messages, only the configured model, max_tokens at most max_tokens, at
-most max_requests requests per job (retries included), bodies at most 32 MiB
-with a Content-Length, no duplicate keys, no server-side tools, no content
-the API would fetch itself (a URL or file source), only the anthropic-beta
-values the CLI sends in a normal run, and no new request once the job's
-answers have cost budget_usd. Anything else gets an error and a log line. It
-holds no key.
+/v1/messages and /v1/messages/count_tokens, only the configured model,
+max_tokens at most max_tokens, only the top-level fields in FIELDS (so
+nothing that changes the price per token, such as fast mode or a data
+residency region), at most max_requests requests per job (retries
+included), bodies at most 32 MiB with a Content-Length, no duplicate keys, no
+server-side tools, no content the API would fetch itself (a URL or file
+source), only the anthropic-beta values the CLI sends in a normal run, and no
+new request once the job's answers have cost budget_usd. Anything else gets
+an error and a log line. It holds no key.
 
 Cost is counted from the usage each answer reports, at the model's list
-prices in the config, so requests already in flight when the budget runs out
-still finish. At most max_in_flight requests are in flight at once (more
-wait), which bounds that overshoot: each one can add at most a full context
-window of input plus max_tokens of output. The prices belong to the model, so
-a model change needs new prices.
+prices in the config. The guard reads every answer to its end, even after
+the caller hangs up, so a caller can't skip the count by leaving early. An
+answer that ends without its final usage (a stream cut off upstream) is
+charged its worst case: max_tokens of output, plus the input it reported or,
+if it reported none, one token per body byte at the dearest input price.
+count_tokens requests aren't billed by the API, so they cost nothing here,
+but they count against max_requests.
+
+Requests already in flight when the budget runs out still finish. At most
+max_in_flight requests are in flight at once (more wait), which bounds that
+overshoot: each one adds at most a full context window of input at the
+dearest input price plus max_tokens of output. With claude-opus-5-5's 1M
+window, one-hour cache writes at $8 per million and 32000 tokens at $20 per
+million, that's $8.64 a request, so a job spends at most budget_usd + 4 x
+$8.64 = $40.56. The prices belong to the model, so a model change needs new
+prices.
 
 Env: MODEL_CONFIG (reviewer/model.json), STATE (a JSON file the guard alone
-writes: requests that passed its checks, requests forwarded, dollars spent;
-the runner's ledger reads it). Logs one line per request to stderr, never the
-body. The job log is public, so the runner prints this log with workflow
-commands stopped.
+writes: requests that passed its checks, messages forwarded, count_tokens
+forwarded, dollars spent; the runner's ledger reads it). Logs one line per
+request to stderr, never the body. The job log is public, so the runner
+prints this log with workflow commands stopped.
 """
 
 import http.client
@@ -42,9 +55,11 @@ MAX_TOKENS = CONFIG["max_tokens"]
 MAX_REQUESTS = CONFIG["max_requests"]
 BUDGET = CONFIG["budget_usd"]
 PRICES = CONFIG["prices_per_million"]
+INPUT_PRICE_MAX = max(v for k, v in PRICES.items() if k != "output_tokens")
 IN_FLIGHT = threading.BoundedSemaphore(CONFIG["max_in_flight"])
 STATE = os.environ["STATE"]
 MAX_BODY = 32 << 20
+MESSAGES, COUNT = "/v1/messages", "/v1/messages/count_tokens"
 # What the agent CLI 2.1.345 sent in every request of a stub run with the
 # review's flags, a subagent and structured output. A CLI bump that adds one
 # shows up as a refused request naming it.
@@ -59,6 +74,26 @@ BETAS = {
     "thinking-display-updates-2026-08-18",
     "thinking-token-count-2026-05-13",
 }
+# The top-level fields 2.1.345 sent in the same runs, plus tool_choice and
+# cache_control, which leave the price per token alone and which the CLI may
+# send in turns a stub run doesn't reach. Everything else is refused by name:
+# speed and inference_geo bill at a premium the budget doesn't count, and
+# others (fallbacks, service_tier, mcp_servers, container) route or bill
+# work elsewhere.
+FIELDS = {
+    "cache_control",
+    "context_management",
+    "max_tokens",
+    "messages",
+    "metadata",
+    "model",
+    "output_config",
+    "stream",
+    "system",
+    "thinking",
+    "tool_choice",
+    "tools",
+}
 # Hop-by-hop headers belong to each connection, not to the request.
 # accept-encoding goes too, so answers come back uncompressed and their usage
 # can be read.
@@ -71,6 +106,7 @@ INLINE_SOURCES = {"base64", "text", "content"}
 lock = threading.Lock()
 count = 0
 forwarded = 0
+counted_tokens = 0
 spent = 0.0
 
 
@@ -91,13 +127,16 @@ def fetches(o):
 
 class Usage:
     """The usage one answer reports, from its JSON body or its event stream.
-    message_start holds the input side and message_delta the running output
-    count, so each field keeps the largest value seen."""
+    message_start holds the input side and message_delta the final output
+    count, so each field keeps the largest value seen, and final says whether
+    the final count arrived."""
 
     FIELDS = ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+    INPUT = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
 
     def __init__(self):
         self.tokens = {}
+        self.final = False
         self.buf = b""
 
     def keep(self, k, v):
@@ -119,6 +158,9 @@ class Usage:
                 cc = u.get("cache_creation")
                 if isinstance(cc, dict):
                     self.keep("cache_creation_1h_input_tokens", cc.get("ephemeral_1h_input_tokens"))
+        # A whole answer's usage is final; in a stream only message_delta's is.
+        if isinstance(e.get("usage"), dict) and e.get("type") in ("message", "message_delta"):
+            self.final = True
 
     def feed(self, chunk):
         """Reads the data lines of an event stream as they pass."""
@@ -130,17 +172,25 @@ class Usage:
         if len(self.buf) > MAX_BODY:
             self.buf = b""
 
-    def cost(self):
-        """Dollars at list prices. cache_creation_input_tokens counts writes of
-        both cache lifetimes, so the one-hour ones come out of it and are
-        priced at their own rate."""
+    def input_cost(self):
+        """Dollars for the input side at list prices. cache_creation_input_tokens
+        counts writes of both cache lifetimes, so the one-hour ones come out of
+        it and are priced at their own rate."""
         t = self.tokens
         h1 = min(t.get("cache_creation_1h_input_tokens", 0), t.get("cache_creation_input_tokens", 0))
         return (t.get("input_tokens", 0) * PRICES["input_tokens"]
-                + t.get("output_tokens", 0) * PRICES["output_tokens"]
                 + (t.get("cache_creation_input_tokens", 0) - h1) * PRICES["cache_creation_input_tokens"]
                 + h1 * PRICES["cache_creation_1h_input_tokens"]
                 + t.get("cache_read_input_tokens", 0) * PRICES["cache_read_input_tokens"]) / 1e6
+
+    def cost(self, body_bytes, max_tokens):
+        """What the answer cost: its own usage when the final count arrived,
+        otherwise the worst case the docstring at the top describes."""
+        if self.final:
+            return self.input_cost() + self.tokens.get("output_tokens", 0) * PRICES["output_tokens"] / 1e6
+        seen_input = any(k in self.tokens for k in self.INPUT)
+        cost_in = self.input_cost() if seen_input else body_bytes * INPUT_PRICE_MAX / 1e6
+        return cost_in + max_tokens * PRICES["output_tokens"] / 1e6
 
 
 def save_state():
@@ -148,7 +198,8 @@ def save_state():
     held."""
     tmp = STATE + ".tmp"
     with open(tmp, "w") as f:
-        json.dump({"requests": count, "forwarded": forwarded, "spent_usd": round(spent, 6)}, f)
+        json.dump({"requests": count, "forwarded": forwarded, "count_tokens": counted_tokens,
+                   "spent_usd": round(spent, 6)}, f)
     os.replace(tmp, STATE)
 
 
@@ -180,21 +231,25 @@ class Handler(BaseHTTPRequestHandler):
     def refuse(self, code, why):
         log("refused %s %s: %s" % (self.command, urlsplit(self.path).path, why))
         body = json.dumps({"type": "error", "error": {"type": "permission_error", "message": "factory guard: " + why}}).encode()
-        self.send_response(code)
-        self.send_header("content-type", "application/json")
-        self.send_header("content-length", str(len(body)))
-        self.send_header("connection", "close")
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(code)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(body)))
+            self.send_header("connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+        except OSError:
+            pass
 
     def do_GET(self):
-        self.refuse(403, "only POST /v1/messages")
+        self.refuse(403, "only POST /v1/messages and /v1/messages/count_tokens")
 
     do_HEAD = do_PUT = do_DELETE = do_PATCH = do_GET
 
     def do_POST(self):
-        if urlsplit(self.path).path != "/v1/messages":
-            return self.refuse(403, "only POST /v1/messages")
+        path = urlsplit(self.path).path
+        if path not in (MESSAGES, COUNT):
+            return self.refuse(403, "only POST /v1/messages and /v1/messages/count_tokens")
         length = self.headers.get("content-length", "")
         if not length.isdigit() or int(length) > MAX_BODY:
             return self.refuse(413, "content-length %r isn't a number up to %d" % (length, MAX_BODY))
@@ -206,8 +261,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.refuse(400, "body isn't a JSON object with unique keys: %s" % e)
         if model != MODEL:
             return self.refuse(403, "model %r isn't %r" % (model, MODEL))
-        if not isinstance(max_tokens, int) or max_tokens > MAX_TOKENS:
+        # count_tokens takes no max_tokens and generates nothing.
+        if path == MESSAGES and (not isinstance(max_tokens, int) or max_tokens > MAX_TOKENS):
             return self.refuse(403, "max_tokens %r is over %d" % (max_tokens, MAX_TOKENS))
+        extra = sorted(set(body) - FIELDS)
+        if extra:
+            return self.refuse(403, "top-level fields %s" % ", ".join(extra))
         # A tool with a type is one the API runs itself (web search, web
         # fetch, code execution), billed on top of the tokens. The CLI's own
         # tools are plain custom tools.
@@ -226,10 +285,10 @@ class Handler(BaseHTTPRequestHandler):
         if fetched:
             return self.refuse(403, "a content block has a URL or file source, which the API would fetch")
         with IN_FLIGHT:
-            self.forward(raw, body)
+            self.forward(path, raw, body)
 
-    def forward(self, raw, body):
-        global count, forwarded, spent
+    def forward(self, path, raw, body):
+        global count, forwarded, counted_tokens, spent
         # Requests that pass the checks above count, refused for the budget
         # or not, so the count cap still holds once the budget is spent.
         with lock:
@@ -241,30 +300,60 @@ class Handler(BaseHTTPRequestHandler):
         if so_far >= BUDGET:
             return self.refuse(403, "this job's answers have cost $%.2f, past its budget of $%.2f" % (so_far, BUDGET))
         with lock:
-            forwarded += 1
+            if path == MESSAGES:
+                forwarded += 1
+            else:
+                counted_tokens += 1
             save_state()
-        log("request %d/%d model=%s max_tokens=%d stream=%s" % (n, MAX_REQUESTS, body["model"], body["max_tokens"],
-                                                                 body.get("stream")))
+        if path == MESSAGES:
+            log("request %d/%d model=%s max_tokens=%d stream=%s" % (n, MAX_REQUESTS, body["model"], body["max_tokens"],
+                                                                     body.get("stream")))
+        else:
+            log("request %d/%d count_tokens model=%s" % (n, MAX_REQUESTS, body["model"]))
 
         headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
         up = http.client.HTTPConnection("127.0.0.1", 8788, timeout=900)
         usage = Usage()
+        status = None
+        sent = False
+        # caller: whether the VM's side is still there to write to. When a
+        # write fails, the answer is still read to its end and counted.
+        caller = True
+
+        def relay(data):
+            nonlocal caller
+            if not caller:
+                return
+            try:
+                self.wfile.write(data)
+                self.wfile.flush()
+            except OSError:
+                caller = False
+                log("request %d: the caller hung up; reading the answer to its end to count it" % n)
+
         try:
             up.request("POST", self.path, raw, headers)
+            sent = True
             resp = up.getresponse()
-            self.send_response(resp.status, resp.reason)
+            status = resp.status
             length = resp.getheader("content-length")
-            for k, v in resp.getheaders():
-                if k.lower() not in HOP:
-                    self.send_header(k, v)
-            self.send_header("connection", "close")
-            # A streamed answer has no length, so it goes out chunked, chunk
-            # by chunk as it arrives: the CLI reads events as they come.
-            if length is not None:
-                self.send_header("content-length", length)
-            else:
-                self.send_header("transfer-encoding", "chunked")
-            self.end_headers()
+            try:
+                self.send_response(resp.status, resp.reason)
+                for k, v in resp.getheaders():
+                    if k.lower() not in HOP:
+                        self.send_header(k, v)
+                self.send_header("connection", "close")
+                # A streamed answer has no length, so it goes out chunked,
+                # chunk by chunk as it arrives: the CLI reads events as they
+                # come.
+                if length is not None:
+                    self.send_header("content-length", length)
+                else:
+                    self.send_header("transfer-encoding", "chunked")
+                self.end_headers()
+            except OSError:
+                caller = False
+                log("request %d: the caller hung up; reading the answer to its end to count it" % n)
             streamed = "text/event-stream" in (resp.getheader("content-type") or "")
             whole = b""
             while True:
@@ -275,13 +364,9 @@ class Handler(BaseHTTPRequestHandler):
                     usage.feed(chunk)
                 elif len(whole) <= MAX_BODY:
                     whole += chunk
-                if length is None:
-                    self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
-                else:
-                    self.wfile.write(chunk)
-                self.wfile.flush()
+                relay(chunk if length is not None else b"%x\r\n%s\r\n" % (len(chunk), chunk))
             if length is None:
-                self.wfile.write(b"0\r\n\r\n")
+                relay(b"0\r\n\r\n")
             if not streamed:
                 usage.note(whole)
             if resp.status >= 400:
@@ -291,12 +376,20 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             up.close()
             self.close_connection = True
-            # Whatever the answer reported before it ended counts.
+            # The API bills a successful answer, not an error, and never a
+            # count. A successful answer without its final usage, or a request
+            # that reached the upstream but got no answer back, is charged its
+            # worst case (Usage.cost).
+            cost = 0.0
+            if path == MESSAGES and sent and (status is None or status < 300):
+                cost = usage.cost(len(raw), body["max_tokens"])
+                if not usage.final:
+                    log("request %d: the answer ended without its final usage; charged its worst case" % n)
             with lock:
-                spent += usage.cost()
+                spent += cost
                 total = spent
                 save_state()
-            log("request %d: cost $%.4f, job total $%.4f" % (n, usage.cost(), total))
+            log("request %d: cost $%.4f, job total $%.4f" % (n, cost, total))
 
 
 with lock:

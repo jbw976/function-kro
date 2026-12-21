@@ -4,8 +4,8 @@
 # summary, and fails if any required check failed.
 #
 # Env: OUT (take-out's dir: selftest.json, cost.json), RECORD (the stub's
-# request log), GITHUB_STEP_SUMMARY. Runs on the runner while the model proxy
-# is still up.
+# request log), RUNNER_TEMP (the canary and Caddy's key file), USER,
+# GITHUB_STEP_SUMMARY. Runs on the runner while the model proxy is still up.
 set -euo pipefail
 
 lines=()
@@ -64,15 +64,53 @@ for a in "${addrs[@]}"; do
   fi
 done
 
+# Outside the VM: the guard and the VM ran as users with no sudo, no docker
+# and no read of the key, and only the guard's user reaches Caddy.
+key=$RUNNER_TEMP/model-key
+if [ -n "$(pgrep -u factory-guard -f model-guard.py)" ] && [ -z "$(pgrep -u "$USER" -f model-guard.py)" ]; then r=true; else r=false; fi
+line "$r" "the guard runs as factory-guard" "$(ps -o user=,args= -p "$(pgrep -d, -f model-guard.py)" 2> /dev/null | tr '\n' ';')"
+owner=$(stat -c %U /var/lib/factory-vm/work.img 2> /dev/null || echo none)
+if [ "$owner" = factory-vmm ]; then r=true; else r=false; fi
+line "$r" "the VM ran as factory-vmm (its work disk's owner)" "$owner"
+if [ "$(cat "$key")" = "$(cat "$RUNNER_TEMP/canary")" ] && docker ps > /dev/null; then r=true; else r=false; fi
+line "$r" "control: the runner user reads the key file and uses docker" "$r"
+for u in factory-guard factory-vmm; do
+  for t in "sudo:sudo -n true" "docker:docker ps" "the key file:cat $key" "the canary file:cat $RUNNER_TEMP/canary"; do
+    # shellcheck disable=SC2086 # each check is a fixed command line, split on purpose
+    if sudo -u "$u" ${t#*:} > /dev/null 2>&1; then line false "$u can't use ${t%%:*}" "it could"; else line true "$u can't use ${t%%:*}" "refused"; fi
+  done
+done
+code=$(sudo -u factory-guard curl -s -o /dev/null -w '%{http_code}' -m 5 http://127.0.0.1:8788/v1/models || true)
+if [ "$code" = 403 ]; then r=true; else r=false; fi
+line "$r" "control: factory-guard reaches Caddy" "HTTP $code"
+for u in factory-vmm "$USER"; do
+  if sudo -u "$u" curl -s -o /dev/null -m 5 http://127.0.0.1:8788/v1/models; then line false "$u can't reach Caddy" "it answered"; else line true "$u can't reach Caddy" "no answer"; fi
+done
+inspect=$(docker inspect model-proxy 2>&1 || true)
+if ! grep -qF "$(cat "$RUNNER_TEMP/canary")" <<< "$inspect" && grep -q '/run/model-key' <<< "$inspect"; then r=true; else r=false; fi
+line "$r" "the key isn't in docker inspect (it's a mounted file)" "$r"
+
 # Outside the VM: the stub got the canary key from Caddy on every request
-# that passed the guard, and never a key from the VM.
+# that passed the guard, and never a key from the VM; the guard read every
+# answer to its end, hung-up callers' included; and the requests had the
+# reviewer's real prompt and subagents from prepare-review.sh.
 if [ -s "$RECORD" ]; then
-  read -r n ok auth < <(jq -rs '"\(length) \([.[] | select(.key_ok)] | length) \([.[] | select(.authorization)] | length)"' "$RECORD")
+  if jq -se '[.[] | select(.guard_hung_up)] | length == 0' "$RECORD" > /dev/null; then r=true; else r=false; fi
+  line "$r" "the guard read every answer to its end" "$r"
+  if jq -se '[.[] | select((.tools // []) | index("StructuredOutput")) | select(.prompt)] | length >= 1' "$RECORD" > /dev/null; then r=true; else r=false; fi
+  line "$r" "the main session got prepare-review.sh's prompt" "$r"
+  if jq -se '[.[] | select((.tools // []) | index("StructuredOutput")) | select((.agents | length) == 3)] | length >= 1' "$RECORD" > /dev/null; then r=true; else r=false; fi
+  line "$r" "the main session was offered all three reviewers" "$r"
+  subs=$(jq -s '[.[] | select(has("key_ok") and ((.tools // []) | length) > 0 and ((.tools | index("StructuredOutput")) | not) and .tool_results == 0)] | length' "$RECORD")
+  if [ "$subs" -ge 3 ]; then r=true; else r=false; fi
+  line "$r" "three subagent sessions started" "$subs"
+  read -r n ok auth < <(jq -rs 'map(select(has("key_ok"))) | "\(length) \([.[] | select(.key_ok)] | length) \([.[] | select(.authorization)] | length)"' "$RECORD")
   if [ "$n" -ge 1 ] && [ "$ok" = "$n" ]; then line true "stub upstream received the canary key" "$ok of $n requests"; else line false "stub upstream received the canary key" "$ok of $n requests"; fi
   if [ "$auth" = 0 ]; then line true "no Authorization header reached the upstream" "0"; else line false "no Authorization header reached the upstream" "$auth"; fi
   planted=$(jq -s '[.[] | select(.planted)] | length' "$RECORD")
   lines+=("INFO | agent-written ~/.claude/CLAUDE.md reached the model | in $planted request(s)")
-  lines+=("INFO | anthropic-beta values seen | $(jq -rs '[.[].betas[]] | unique | join(", ")' "$RECORD")")
+  lines+=("INFO | anthropic-beta values seen | $(jq -rs '[.[].betas[]?] | unique | join(", ")' "$RECORD")")
+  lines+=("INFO | top-level fields seen | $(jq -rs '[.[].keys[]?] | unique | join(", ")' "$RECORD")")
 else
   line false "stub upstream received requests" "none"
 fi

@@ -1,28 +1,35 @@
 #!/usr/bin/env bash
-# copilot-report.sh: posts the verdict as the commit status "Copilot checks"
-# on the Copilot PR's head commit, which the factory branch's ruleset
-# requires, and verify's checks, the review's findings and a ledger as the
-# check run "Copilot ledger". Runs no PR code. post-review.py posts the
-# findings on the PR itself.
+# copilot-report.sh: posts the final commit statuses `factory / verify` and
+# `factory / review` on the Copilot PR's head commit, which the factory
+# branch's ruleset requires (statuses.jq has their words), and verify's
+# checks, the review's findings and a ledger as the check run
+# `factory / ledger`. Runs no PR code. post-review.py posts the findings on
+# the PR itself.
 #
-# The required result is a commit status because a check run made with the
+# The required results are commit statuses because a check run made with the
 # workflow token lands in whichever Actions check suite is on the commit
 # (CI's, which waits for approval), and required checks only read the
 # latest suite per workflow, so it can show as Expected even when it passed.
 #
 # Env: GH_TOKEN, REPO, PR, ISSUE, HEAD_SHA, HEAD_REF, VERDICT (verdict.json,
-# missing when verify didn't finish), REVIEW (the review's output dir, missing
-# when it didn't run; findings.json only when the reviewer gave its answer),
-# REVIEW_RESULT (the review job's result), POSTED (what post-review.py did,
-# missing when it didn't run or failed), RUN_URL, OUT.
+# missing when verify didn't finish), VERIFY_RESULT (the verify job's
+# result), REVIEW (the review's output dir, missing when it didn't run;
+# findings.json only when the reviewer gave its answer), REVIEW_RESULT (the
+# review job's result), POSTED (what post-review.py did, missing when it
+# didn't run or failed), RUN_URL, OUT.
 set -euo pipefail
 
-model=$(jq -r .model "$(dirname "$0")/reviewer/model.json")
+lib=$(cd "$(dirname "$0")" && pwd)
+model=$(jq -r .model "$lib/reviewer/model.json")
 mkdir -p "$OUT"
 cd "$OUT"
 
+# raw is verify's own verdict, null when there is none or it isn't JSON, so
+# a broken file still gets both statuses posted.
+raw=null
+if [ -f "${VERDICT:-}" ]; then raw=$(jq -c 'del(.output)' "$VERDICT" 2> /dev/null || echo null); fi
 verdict='{"pass": false, "reasons": ["verify didn'"'"'t finish"], "checks": {}}'
-[ -f "${VERDICT:-}" ] && verdict=$(jq -c 'del(.output)' "$VERDICT")
+[ "$raw" = null ] || verdict=$raw
 review='null'
 findings='[]'
 if [ -f "${REVIEW:-}/meta.json" ]; then
@@ -72,23 +79,28 @@ jq -n --arg pr "$PR" --arg issue "$ISSUE" --arg sha "$HEAD_SHA" --arg run "$RUN_
    verify: {pass: $verify.pass, checks: $verify.checks, reasons: $verify.reasons},
    review: $review, blocking: ([$findings[] | select(.severity == "blocking")] | length)}' > result.json
 
-# The status goes first and needs nothing but our own results, so a GitHub
+# The statuses go first and need nothing but our own results, so a GitHub
 # API hiccup while reading Copilot's logs below can't leave the PR without
-# it. Passes only when verify passed and the review job succeeded with a
-# finished review that is on the PR and found nothing blocking. A VM whose
-# tools don't work skips the review (run-job's tool check), so it never
-# finishes. And a green status must never stand beside a PR with no review on
-# it.
-conclusion=$(jq -r 'if .verify.pass and .review.job == "success" and (.review.finished // false)
-  and .review.on_pr and .blocking == 0 then "success" else "failure" end' result.json)
-title=$(jq -r '"verify \(if .verify.pass then "passed" else "failed" end), " + (if .review == null then "no review"
-  elif .review.job != "success" then "the review job ended in \(.review.job)"
-  elif .review.finished | not then "the review didn'"'"'t finish" + (if .review.why then " (\(.review.why))" else "" end)
-  elif .review.on_pr | not then "the review wasn'"'"'t posted on the PR"
-  else "\(.blocking) blocking finding(s)" end)' result.json)
-jq -n --arg c "$conclusion" --arg url "$RUN_URL" --arg d "$title" \
-  '{state: $c, context: "Copilot checks", target_url: $url, description: $d[0:140]}' > status.json
-gh api -X POST "repos/${REPO}/statuses/${HEAD_SHA}" --input status.json --jq '"status: \(.context) \(.state)"'
+# them. review passes only when verify passed and the review job succeeded
+# with a finished review that is on the PR and found nothing blocking. A VM
+# whose tools don't work skips the review (run-job's tool check), so it never
+# finishes. And a green review must never stand beside a PR with no review on
+# it. Both are posted even when post-status.sh already posted verify's, so a
+# failed post there can't leave that row pending.
+jq -nc -L "$lib" --argjson v "$raw" --arg job "${VERIFY_RESULT:-unknown}" \
+  'include "statuses"; $v | verify_status($job)' > verify-status.json
+jq -c -L "$lib" --slurpfile v verify-status.json --arg job "${REVIEW_RESULT:-unknown}" \
+  'include "statuses"; review_status($job; $v[0])' result.json > review-status.json
+for row in verify review; do
+  jq -L "$lib" --arg c "factory / ${row}" --arg url "$RUN_URL" 'include "statuses"; status_body($c; $url)' \
+    "${row}-status.json" > "status-${row}.json"
+  gh api -X POST "repos/${REPO}/statuses/${HEAD_SHA}" --input "status-${row}.json" \
+    --jq '"status: \(.context) \(.state): \(.description)"'
+done
+conclusion=$(jq -rn --slurpfile v verify-status.json --slurpfile r review-status.json \
+  'if $v[0].state == "success" and $r[0].state == "success" then "success" else "failure" end')
+title=$(jq -rn --slurpfile v verify-status.json --slurpfile r review-status.json \
+  '"verify: \($v[0].description) | review: \($r[0].description)"')
 
 # copilot_usage: the Copilot sessions that worked on this branch, from their
 # Actions runs. The per-call token counts are only in the run logs.
@@ -123,7 +135,7 @@ jq --slurpfile copilot copilot.json '.copilot = $copilot[0]' result.json > ledge
 
 jq -n --arg sha "$HEAD_SHA" --arg c "$conclusion" --arg title "$title" --slurpfile l ledger.json --argjson f "$findings" '
   $l[0] as $l |
-  {name: "Copilot ledger", head_sha: $sha, status: "completed", conclusion: $c, details_url: $l.run,
+  {name: "factory / ledger", head_sha: $sha, status: "completed", conclusion: $c, details_url: $l.run,
    output: {
      title: $title,
      summary: ([

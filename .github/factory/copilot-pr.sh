@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # copilot-pr.sh: finds the Copilot PR to check and the issue it fixes, and
 # writes that issue as task.md for the reviewer. It stops with a notice, and
-# so with no "Copilot checks" status at all, unless:
+# so with no factory status at all, unless:
 # - the PR is open, from a copilot/ branch in this repo, into the default
 #   branch, and its head is still the commit CI ran for once every Copilot
 #   session on the branch has ended (waiting at most 10 minutes)

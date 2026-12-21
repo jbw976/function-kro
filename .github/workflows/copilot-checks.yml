@@ -1,11 +1,17 @@
-name: Copilot checks
+name: factory checks
 
 # Runs the factory's verify and reviewer on a PR Copilot cloud agent opened,
-# posts the verdict as the commit status "Copilot checks" (required on
-# factory) and a ledger as a check run on the PR's head commit, and posts the
-# reviewer's findings as one COMMENT review:
+# posts their results as the commit statuses `factory / verify` and
+# `factory / review` (both required on factory) and a ledger as the check run
+# `factory / ledger` on the PR's head commit, and posts the reviewer's
+# findings as one COMMENT review:
 #
-#   find -> verify -> review -> report
+#   find -> started -> verify -> verified -> review -> report
+#
+# started, verified and report post the statuses (post-status.sh,
+# copilot-report.sh), so each row is pending with a link to this run from the
+# moment find knows the PR's head, and every way a run ends leaves it green or
+# red with a reason.
 #
 # It starts from CI's workflow_run "requested" event, which fires on every
 # push to a PR even while CI itself waits for "Approve and run workflows",
@@ -15,7 +21,8 @@ name: Copilot checks
 # branch, never from the PR. verify runs PR code with no secret and a
 # read-only token. review runs only after verify passed, with a read-only
 # token, and runs the reviewer and any PR code in a VM that never holds the
-# model key. report holds the only write token and runs no PR code or model.
+# model key. Only started, verified and report hold write tokens, and none
+# of them runs PR code or a model.
 on:
   workflow_run:
     workflows: [CI]
@@ -75,6 +82,30 @@ jobs:
           path: ${{ runner.temp }}/find/task.md
           if-no-files-found: error
 
+  # Both rows go pending as soon as we know which head we're checking. A run
+  # find stopped (an earlier Copilot push, a PR we don't check) posts nothing.
+  started:
+    needs: find
+    if: needs.find.outputs.go == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      statuses: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Mark both rows pending
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ needs.find.outputs.head-sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: bash .github/factory/post-status.sh started
+
   verify:
     needs: find
     if: needs.find.outputs.go == 'true'
@@ -125,6 +156,45 @@ jobs:
           change: copilot-change
           verdict: verdict
           type: ${{ needs.find.outputs.type }}
+
+  # verify's row turns green or red as soon as verify ends, rather than after
+  # the review, and the review's row says the review is running or won't run.
+  # It needs started so its posts always land after started's pending ones,
+  # and runs however verify ended, cancelled included.
+  verified:
+    needs: [find, started, verify]
+    if: always() && needs.find.outputs.go == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      statuses: write
+    steps:
+      - name: Checkout
+        if: always()
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      # Missing when verify stopped before uploading it; the status says so.
+      - name: Download the verdict
+        if: always()
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: verdict
+          path: ${{ runner.temp }}/verdict
+
+      - name: Post verify's result
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ needs.find.outputs.head-sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          VERDICT: ${{ runner.temp }}/verdict/verdict.json
+          VERIFY_RESULT: ${{ needs.verify.result }}
+        run: bash .github/factory/post-status.sh verified
 
   # The reviewer from the review bake-off, a coordinator and three
   # fresh-context reviewers in the agent CLI (prompts and rules in
@@ -234,7 +304,7 @@ jobs:
         run: bash factory/.github/factory/proxy.sh
 
       # Fails when the VM couldn't run its job. A review that didn't finish
-      # leaves no findings.json, and report then fails "Copilot checks".
+      # leaves no findings.json, and report then fails `factory / review`.
       - name: Review in the VM
         env:
           FACTORY: ${{ github.workspace }}/factory
@@ -254,9 +324,11 @@ jobs:
           path: ${{ runner.temp }}/out/
           if-no-files-found: ignore
 
+  # Runs however the jobs before it ended, a cancelled run included, so
+  # neither row is left pending; a cancelled run posts no review.
   report:
-    needs: [find, verify, review]
-    if: ${{ !cancelled() && needs.find.outputs.go == 'true' }}
+    needs: [find, verify, verified, review]
+    if: always() && needs.find.outputs.go == 'true'
     # One report at a time per PR and head, whichever trigger started the
     # run, so post-review.py's check for an earlier review of the same head
     # can't race another run's post. Reports for different heads never share
@@ -275,12 +347,14 @@ jobs:
       statuses: write
     steps:
       - name: Checkout
+        if: always()
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
       # Either can be missing when its job stopped early; the report says so.
       - name: Download the verdict
+        if: always()
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -288,7 +362,7 @@ jobs:
           path: ${{ runner.temp }}/results/verdict
 
       - name: Download the findings
-        if: needs.review.result != 'skipped'
+        if: always() && needs.review.result != 'skipped'
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -298,7 +372,7 @@ jobs:
       # The review goes up before the status, because the status only
       # counts a review that is on the PR. post-review.py writes what it did
       # to POSTED. A failed post leaves no POSTED, so report still runs and
-      # posts a red status.
+      # posts a red review status.
       - name: Post the review
         if: ${{ !cancelled() && needs.review.result == 'success' }}
         continue-on-error: true
@@ -311,7 +385,7 @@ jobs:
         run: python3 .github/factory/post-review.py --repo "$REPO" --pr "$PR" --dir "$REVIEW" --outcome "$POSTED"
 
       - name: Report
-        if: ${{ !cancelled() }}
+        if: always()
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -320,6 +394,7 @@ jobs:
           HEAD_SHA: ${{ needs.find.outputs.head-sha }}
           HEAD_REF: ${{ needs.find.outputs.head-ref }}
           VERDICT: ${{ runner.temp }}/results/verdict/verdict.json
+          VERIFY_RESULT: ${{ needs.verify.result }}
           REVIEW: ${{ runner.temp }}/results/review
           REVIEW_RESULT: ${{ needs.review.result }}
           POSTED: ${{ runner.temp }}/results/posted.json

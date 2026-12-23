@@ -107,30 +107,57 @@ rows="verify review"
 # real result, with a note.
 if [ "$raw" = null ] && [ "${VERIFY_RESULT:-}" = success ]; then
   rows=review
-  # verify's job succeeds only when its verdict passed, so the row verified
-  # posted is green; the ledger says the same, and why it has no checks.
-  jq -c '{state: "success", short: "", link: "verify", description: "verify'"'"'s job passed; report couldn'"'"'t read its verdict"}' \
-    <<< '{}' > verify-status.json
-  jq -c '.verify = {pass: true, checks: {}, reasons: [], unread: "report couldn'"'"'t read verify'"'"'s verdict; its job passed"}' \
+  # What verify's row says we read from the head instead of assuming it's
+  # green: verified posts it red when it couldn't read the verdict either,
+  # and a row its post never reached stays pending until settle turns it red.
+  # Only a green row counts as green, for the ledger and for ready.sh; a row
+  # we can't read counts as not green.
+  unread="report couldn't read verify's verdict"
+  vrow=null
+  for i in 1 2 3; do
+    vrow=$(timeout 15 gh api "repos/${REPO}/commits/${HEAD_SHA}/statuses?per_page=100" 2> /dev/null \
+      | jq -c '[.[] | select(.context == "factory / verify")] | max_by(.id) // {state: "none"}' 2> /dev/null) && break
+    vrow=null
+    [ "$i" = 3 ] || sleep 5
+  done
+  jq -c --arg unread "$unread" '
+    (if . == null then "reading its row failed too"
+     elif .state == "none" then "it has no row"
+     else "its row is \(.state): \(.description)" end) as $row
+    | {state: (if .state? == "success" then "success" else "failure" end), short: "", link: "verify",
+       description: (if .state? == "success" then .description else "\($unread); \($row)" end),
+       unread: "\($unread); \($row)", target_url: .target_url?}' <<< "$vrow" > verify-status.json
+  jq -c --slurpfile v verify-status.json \
+    '.verify = {pass: ($v[0].state == "success"), checks: {}, reasons: [], unread: $v[0].unread}' \
     result.json > result.tmp && mv result.tmp result.json
-  jq -c '(.description + " (report couldn'"'"'t read verify'"'"'s verdict)") as $d
+  # The green row as it stands on the head, for ready.sh's comment.
+  if jq -e '.state == "success"' verify-status.json > /dev/null; then
+    jq -c '{state, context: "factory / verify", target_url, description}' verify-status.json > status-verify.json
+  fi
+  jq -c --arg unread "$unread" '(.description + " (\($unread))") as $d
     | if ($d | length) <= 140 then .description = $d else . end' review-status.json > review-status.tmp
   mv review-status.tmp review-status.json
 fi
 # Each post gets three tries, and a row that still fails doesn't stop the
 # other or the ledger; the script fails at the end, and the workflow's settle
 # job then turns a row this run left pending red.
-# Each row links to its own job's page (job-urls.sh), or the run.
+# Each row links the page of the job that holds its reason (its own unless
+# statuses.jq names another as `link`; job-urls.sh has the pages), or the run.
+# status-<row>.json is there only once the row is on the head: ready.sh takes
+# those files as the rows, and it runs even when this script fails.
 post_failed=0
 urls=$(bash "$lib/job-urls.sh") || urls='{}'
 for row in $rows; do
   url=$(jq -r --arg r "$(jq -r --arg r "$row" '.link // $r' "${row}-status.json")" '.[$r] // empty' <<< "$urls" 2> /dev/null) || url=""
   [ -n "$url" ] || url=$RUN_URL
   jq -L "$lib" --arg c "factory / ${row}" --arg url "$url" 'include "statuses"; status_body($c; $url)' \
-    "${row}-status.json" > "status-${row}.json"
+    "${row}-status.json" > "status-${row}.tmp"
   for i in 1 2 3; do
-    gh api -X POST "repos/${REPO}/statuses/${HEAD_SHA}" --input "status-${row}.json" \
-      --jq '"status: \(.context) \(.state): \(.description)"' && continue 2
+    if gh api -X POST "repos/${REPO}/statuses/${HEAD_SHA}" --input "status-${row}.tmp" \
+      --jq '"status: \(.context) \(.state): \(.description)"'; then
+      mv "status-${row}.tmp" "status-${row}.json"
+      continue 2
+    fi
     [ "$i" = 3 ] || sleep 5
   done
   echo "::warning::Couldn't post the factory / ${row} status."

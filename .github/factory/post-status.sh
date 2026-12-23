@@ -12,8 +12,9 @@
 # verify.sh limits those to characters that can't form a workflow command,
 # and they only ever go into a status description as a jq string.
 #
-# Each row links to its own job's page (job-urls.sh), or the run when the
-# job isn't listed yet.
+# Each row links the page of the job that holds its reason: its own, except
+# that a review skipped because of verify links verify's (job-urls.sh has the
+# pages). A job that isn't listed yet gives the run instead.
 #
 # Env: GH_TOKEN, REPO, HEAD_SHA, RUN_ID, RUN_URL; for started also TYPE (the
 # issue's type label); for verified also VERDICT (missing when verify didn't

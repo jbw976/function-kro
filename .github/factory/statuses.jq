@@ -54,7 +54,8 @@ def verify_status($job):
 
 # review_status($c): input is copilot-report.sh's result.json. Its link
 # names the job whose page holds the reason: verify's for a skipped review,
-# report's when the review wasn't posted, the review's otherwise. $c has job
+# report's when report couldn't read the review's output or the review wasn't
+# posted, the review's otherwise. $c has job
 # (the review job's result), verify_job (the verify job's result; the review
 # runs only after verify's job succeeded), verify_short (verify_status's
 # short) and cancelled (the run was cancelled). Green only for a finished
@@ -64,7 +65,7 @@ def review_status($c):
   if $c.verify_job != "success" then red("skipped: \($c.verify_short)") + {link: "verify"}
   elif $c.job == "cancelled" or ($c.job == "skipped" and $c.cancelled) then red("the review was cancelled; see the run")
   elif $c.job != "success" then red("the review job ended in \($c.job); see the run")
-  elif .review == null then red("the review's output couldn't be read; see the run")
+  elif .review == null then red("the review's output couldn't be read; see the run") + {link: "report"}
   elif (.review.finished | not) then
     red("the review didn't finish" + (if .review.why then " (\(.review.why))" else "" end) | fit_with("; see the run"))
   elif (.review.on_pr | not) then

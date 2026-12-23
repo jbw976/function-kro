@@ -8,9 +8,9 @@ name: factory checks
 #
 #   find -> started -> verify -> verified -> review -> report -> settle
 #
-# When both rows end green, report also marks the PR ready for review,
-# requests a review from whoever applied the issue's type label, and tells
-# them in one comment (ready.sh), once per head commit.
+# When both rows end green, report also tells whoever applied the issue's
+# type label that the PR is ready for them, in one comment (ready.sh), once
+# per head commit. The PR stays a draft until they mark it ready.
 #
 # started, verified and report post the statuses (post-status.sh,
 # copilot-report.sh), so each row is pending with a link to this run from the
@@ -431,11 +431,14 @@ jobs:
           OUT: ${{ runner.temp }}/report
         run: bash .github/factory/copilot-report.sh
 
-      # Both rows green: out of draft, a review requested from whoever
-      # approved the task (applied its type label), and one comment telling
-      # them, once per head. Its own step, after the statuses and allowed to
-      # fail, so nothing here can change a row.
+      # Both rows green: one comment telling whoever approved the task
+      # (applied its type label), once per head. Its own step, after the
+      # statuses and allowed to fail, so nothing here can change a row. It
+      # runs when Report failed too, because Report posts the rows first and
+      # can fail afterwards, on the ledger; ready.sh goes by the rows Report
+      # did post.
       - name: Hand the PR to its maintainer
+        if: ${{ !cancelled() }}
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}

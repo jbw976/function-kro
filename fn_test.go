@@ -5746,6 +5746,103 @@ func TestRunFunction(t *testing.T) {
 				},
 			},
 		},
+		"GraphCELInExternalRefAPIVersion": {
+			reason: "A Graph external ref whose apiVersion is a CEL expression should be fetched in the XR's namespace and readable by templates",
+			args: args{
+				req: &fnv1.RunFunctionRequest{
+					Meta: &fnv1.RequestMeta{Tag: "test", Capabilities: []fnv1.Capability{fnv1.Capability_CAPABILITY_CAPABILITIES, fnv1.Capability_CAPABILITY_REQUIRED_SCHEMAS}},
+					Input: resource.MustStructJSON(`{
+						"apiVersion": "kro.fn.crossplane.io/v1alpha1",
+						"kind": "Graph",
+						"nodes": [{
+							"id": "config",
+							"ref": {
+								"apiVersion": "${'v' + '1'}",
+								"kind": "ConfigMap",
+								"metadata": {"name": "platform-config"}
+							}
+						}, {
+							"id": "cm",
+							"template": {
+								"apiVersion": "v1",
+								"kind": "ConfigMap",
+								"metadata": {"name": "cm"},
+								"data": {"region": "${config.data.region}"}
+							}
+						}]
+					}`),
+					Observed: &fnv1.State{
+						Composite: &fnv1.Resource{
+							Resource: resource.MustStructJSON(`{
+								"apiVersion": "example.crossplane.io/v1",
+								"kind": "XBucket",
+								"metadata": {"name": "test-bucket", "namespace": "xr-ns"},
+								"spec": {}
+							}`),
+						},
+					},
+					RequiredSchemas: map[string]*fnv1.Schema{
+						"example.crossplane.io/v1, Kind=XBucket": schemaXBucket,
+						"/v1, Kind=ConfigMap":                    schemaConfigMap,
+					},
+					RequiredResources: map[string]*fnv1.Resources{
+						"config": {
+							Items: []*fnv1.Resource{{
+								Resource: resource.MustStructJSON(`{
+									"apiVersion": "v1",
+									"kind": "ConfigMap",
+									"metadata": {"name": "platform-config", "namespace": "xr-ns"},
+									"data": {"region": "cool-region-2"}
+								}`),
+							}},
+						},
+					},
+				},
+			},
+			want: want{
+				rsp: &fnv1.RunFunctionResponse{
+					Meta: &fnv1.ResponseMeta{Tag: "test", Ttl: durationpb.New(response.DefaultTTL)},
+					Requirements: &fnv1.Requirements{
+						Schemas: map[string]*fnv1.SchemaSelector{
+							"example.crossplane.io/v1, Kind=XBucket": {
+								ApiVersion: "example.crossplane.io/v1",
+								Kind:       "XBucket",
+							},
+							"/v1, Kind=ConfigMap": {
+								ApiVersion: "v1",
+								Kind:       "ConfigMap",
+							},
+						},
+						Resources: map[string]*fnv1.ResourceSelector{
+							"config": {
+								ApiVersion: "v1",
+								Kind:       "ConfigMap",
+								Match:      &fnv1.ResourceSelector_MatchName{MatchName: "platform-config"},
+								Namespace:  new("xr-ns"),
+							},
+						},
+					},
+					Desired: &fnv1.State{
+						Composite: &fnv1.Resource{
+							Resource: resource.MustStructJSON(`{
+								"apiVersion": "example.crossplane.io/v1",
+								"kind": "XBucket"
+							}`),
+						},
+						Resources: map[string]*fnv1.Resource{
+							"cm": {
+								Resource: resource.MustStructJSON(`{
+									"apiVersion": "v1",
+									"kind": "ConfigMap",
+									"metadata": {"name": "cm"},
+									"data": {"region": "cool-region-2"}
+								}`),
+							},
+						},
+					},
+				},
+			},
+		},
 		"TypeMismatch": {
 			reason: "A CEL expression whose type doesn't match the field it writes should return a fatal result",
 			args: args{

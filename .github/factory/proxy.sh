@@ -36,7 +36,9 @@ unset MODEL_API_KEY
 
 # Host is rewritten because an HTTPS upstream checks it. The site address
 # only matches the Host header; bind is what keeps Caddy, which holds the
-# key, listening on loopback alone.
+# key, listening on loopback alone. The second site takes every other Host:
+# without it Caddy answers a request for a host it doesn't serve with an
+# empty 200, which the guard would take for an answer.
 cat > "$RUNNER_TEMP/Caddyfile" <<'EOF'
 {
   admin off
@@ -56,6 +58,10 @@ http://127.0.0.1:8788 {
       flush_interval -1
     }
   }
+  respond 403
+}
+http://:8788 {
+  bind 127.0.0.1
   respond 403
 }
 EOF

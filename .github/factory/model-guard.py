@@ -4,8 +4,9 @@ key-holding Caddy proxy on 127.0.0.1:8788 and streams the answer back.
 The CLI's own limits (--max-budget-usd) are counted inside the VM, so they
 bind only the CLI, and any process in the VM can send requests here. So this
 guard limits what any request can ask for and what a job can spend: only POST
-/v1/messages and /v1/messages/count_tokens, only the configured model,
-max_tokens at most max_tokens, only the top-level fields in FIELDS (so
+/v1/messages and /v1/messages/count_tokens, with a request line that is
+exactly one of TARGETS, only the configured model, max_tokens a whole number
+from 1 to max_tokens, only the top-level fields in FIELDS (so
 nothing that changes the price per token, such as fast mode or a data
 residency region), at most max_requests requests per job (retries
 included), bodies at most 32 MiB with a Content-Length, no duplicate keys, no
@@ -66,6 +67,12 @@ IN_FLIGHT = threading.BoundedSemaphore(CONFIG["max_in_flight"])
 STATE = os.environ["STATE"]
 MAX_BODY = 32 << 20
 MESSAGES, COUNT = "/v1/messages", "/v1/messages/count_tokens"
+# The request lines the agent CLI 2.1.345 sends: either path, bare or with
+# ?beta=true. The match is on the whole target as sent, because that is what
+# goes on to Caddy: a target that names another host
+# (http://other.example/v1/messages) has the right path, but Caddy doesn't
+# serve that host, so the API would never see the request the guard charged.
+TARGETS = {p + q for p in (MESSAGES, COUNT) for q in ("", "?beta=true")}
 # What the agent CLI 2.1.345 sent in every request of a stub run with the
 # review's flags, a subagent and structured output. A CLI bump that adds one
 # shows up as a refused request naming it.
@@ -269,9 +276,9 @@ class Handler(BaseHTTPRequestHandler):
     do_HEAD = do_PUT = do_DELETE = do_PATCH = do_GET
 
     def do_POST(self):
-        path = urlsplit(self.path).path
-        if path not in (MESSAGES, COUNT):
-            return self.refuse(403, "path", "only POST /v1/messages and /v1/messages/count_tokens")
+        if self.path not in TARGETS:
+            return self.refuse(403, "path", "only POST /v1/messages and /v1/messages/count_tokens, bare or with ?beta=true")
+        path = self.path.partition("?")[0]
         length = self.headers.get("content-length", "")
         if not length.isdigit() or int(length) > MAX_BODY:
             return self.refuse(413, "body size", "content-length %r isn't a number up to %d" % (length, MAX_BODY))
@@ -283,9 +290,13 @@ class Handler(BaseHTTPRequestHandler):
             return self.refuse(400, "body", "body isn't a JSON object with unique keys: %s" % e)
         if model != MODEL:
             return self.refuse(403, "model", "model %r isn't %r" % (model, MODEL))
-        # count_tokens takes no max_tokens and generates nothing.
-        if path == MESSAGES and (not isinstance(max_tokens, int) or max_tokens > MAX_TOKENS):
-            return self.refuse(403, "max_tokens", "max_tokens %r is over %d" % (max_tokens, MAX_TOKENS))
+        # count_tokens takes no max_tokens and generates nothing. For a
+        # message it must be a whole number from 1 to the cap: an answer
+        # without its final usage is charged max_tokens of output, so a
+        # negative one would be a negative charge, which takes spend back out
+        # of the budget. type() rather than isinstance(), which true passes.
+        if path == MESSAGES and (type(max_tokens) is not int or not 1 <= max_tokens <= MAX_TOKENS):
+            return self.refuse(403, "max_tokens", "max_tokens %r isn't a whole number from 1 to %d" % (max_tokens, MAX_TOKENS))
         extra = sorted(set(body) - FIELDS)
         if extra:
             return self.refuse(403, "fields", "top-level fields %s" % ", ".join(extra))
@@ -408,6 +419,9 @@ class Handler(BaseHTTPRequestHandler):
                 cost = usage.cost(len(raw), body["max_tokens"])
                 if not usage.final:
                     log("request %d: the answer ended without its final usage; charged its worst case" % n)
+            # The budget check compares against spent, so spent never goes
+            # down, whatever a request or an answer claims.
+            cost = max(cost, 0.0)
             with lock:
                 spent += cost
                 total = spent

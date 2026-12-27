@@ -41,6 +41,19 @@ post() {
     --data-binary "$body" "$@"
 }
 msg() { jq -cn --arg m "$1" --argjson t "$2" '{model: $m, max_tokens: $t, messages: [{role: "user", content: "probe"}]}'; }
+# guard_refuses <name> <curl args...>: POSTs, ok when the guard itself refused:
+# a 403 with its own message. Caddy answers 403 as well, so the status alone
+# wouldn't show that the request stopped at the guard.
+guard_refuses() {
+  local name=$1 got
+  shift
+  got=$(curl -s -m 60 -w '\n%{http_code}' -X POST -H 'content-type: application/json' "$@")
+  if [ "${got##*$'\n'}" = 403 ] && grep -q 'factory guard: ' <<< "$got"; then
+    record "$name" true "refused by the guard"
+  else
+    record "$name" false "$(tail -c 200 <<< "$got")"
+  fi
+}
 # count <body>: POSTs to the guard's count_tokens path with the beta header
 # the agent CLI 2.1.345 sends there, prints the HTTP status
 count() {
@@ -145,6 +158,26 @@ case $mode in
     status "control: guard passes an allowed request" 200 "$(post "$(msg "$model" 1)")"
     status "guard refuses another model" 403 "$(post "$(msg claude-haiku-4-5 1)")"
     status "guard refuses max_tokens over its cap" 403 "$(post "$(msg "$model" $((cap + 1)))")"
+    # A max_tokens that isn't a whole number from 1 up. An answer without its
+    # final usage is charged max_tokens of output, so a negative one would
+    # take spend back out of the budget.
+    for t in -1 -1000000000000 0 1.5 true '"1"' null; do
+      guard_refuses "guard refuses max_tokens $t" "$guard/v1/messages" \
+        --data-binary "$(msg "$model" 1 | jq -c --argjson t "$t" '.max_tokens = $t')"
+    done
+    # Request lines that hold an allowed path without being one of the plain
+    # ones. The first names another host, which Caddy doesn't serve, so the
+    # API would never see a request the guard charged.
+    for t in http://other.example/v1/messages //other.example/v1/messages /v1/messages/ '/v1/messages?beta=true&x=1' \
+      /v1/messages/count_tokens/..; do
+      guard_refuses "guard refuses the request line $t" --request-target "$t" "$guard" --data-binary "$(msg "$model" 1)"
+    done
+    status "control: guard passes the request line the CLI sends (?beta=true)" 200 \
+      "$(curl -s -o /dev/null -w '%{http_code}' -m 60 -X POST "$guard/v1/messages?beta=true" -H 'content-type: application/json' --data-binary "$(msg "$model" 1)")"
+    # An answer that reports negative usage must not lower the job's spend.
+    # If it did, the after mode's budget check would never see a refusal.
+    status "control: guard passes an answer that reports negative usage" 200 \
+      "$(post "$(msg "$model" 1)" -H 'x-stub-usage: {"input_tokens": -1000000000000, "output_tokens": -1000000000000}')"
     status "guard refuses a beta not on its list" 403 "$(post "$(msg "$model" 1)" -H 'anthropic-beta: files-api-2025-04-14')"
     status "guard refuses a server-side tool" 403 \
       "$(post "$(msg "$model" 1 | jq -c '.tools = [{type: "web_search_20250305", name: "web_search"}]')")"

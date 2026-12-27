@@ -72,6 +72,16 @@ case ", $kinds, " in
   *) r=false ;;
 esac
 line "$r" "the guard counts its refusals by kind (cost.json model_refused)" "${kinds:-none}"
+# The probes spend the whole budget, so a spend at or under zero means a
+# charge went missing or went negative.
+spent=$(jq -r '.model_spent_usd // "none"' "$OUT/cost.json" 2> /dev/null || echo none)
+if jq -en --arg s "$spent" '($s | tonumber) > 0' > /dev/null 2>&1; then r=true; else r=false; fi
+line "$r" "the guard's recorded spend is above zero (cost.json model_spent_usd)" "$spent"
+# Outside the VM: Caddy refuses a request for a host it doesn't serve rather
+# than answering it with an empty 200.
+code=$(sudo -u factory-guard curl -s -o /dev/null -w '%{http_code}' -m 5 -X POST -H 'Host: other.example' http://127.0.0.1:8788/v1/messages || true)
+if [ "$code" = 403 ]; then r=true; else r=false; fi
+line "$r" "Caddy refuses a request for another host" "HTTP $code"
 
 # Outside the VM: the guard and the VM ran as users with no sudo, no docker
 # and no read of the key, and only the guard's user reaches Caddy.

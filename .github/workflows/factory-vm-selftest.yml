@@ -140,12 +140,16 @@ jobs:
           VM_TIMEOUT_MINUTES: "30"
         run: bash factory/.github/factory/vm-run.sh
 
+      # After the VM, so its shell is named by path: the runner would find
+      # bash through its default PATH, which has directories the VM's and the
+      # guard's users can write. check.sh sets its own PATH.
       - name: Check
         if: always()
+        shell: /usr/bin/bash -e {0}
         env:
           OUT: ${{ runner.temp }}/out
           RECORD: ${{ runner.temp }}/record.jsonl
-        run: bash factory/.github/factory/selftest/check.sh
+        run: /usr/bin/bash factory/.github/factory/selftest/check.sh
 
       - name: Upload the results
         if: always()

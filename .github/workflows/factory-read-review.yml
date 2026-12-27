@@ -120,12 +120,17 @@ jobs:
         run: bash factory/.github/factory/vm-run.sh
 
       # Whether the review counts. The reason can hold words from the VM, so
-      # only plain characters of it are printed.
+      # only plain characters of it are printed. This step runs after the VM,
+      # as the user that can read the key, so its shell is named by path and
+      # it finds its tools as vm-run.sh does: the runner's default PATH has
+      # directories the VM's and the guard's users can write.
       - name: Check the review counts
+        shell: /usr/bin/bash -e {0}
         env:
           OUT: ${{ runner.temp }}/out
           READ_ONLY: "true"
         run: |
+          export PATH=/usr/sbin:/usr/bin:/sbin:/bin
           gate=$(bash factory/.github/factory/review-gate.sh "$OUT")
           why=$(jq -r '.why // "the reviewer gave no answer"' <<< "$gate" | tr -c "A-Za-z0-9 ._/,:()'\n-" '?')
           {

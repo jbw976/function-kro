@@ -1,0 +1,157 @@
+name: factory read-only review
+
+# Runs the factory's reviewer on a change nobody has vetted, the way a
+# stranger's PR will be reviewed: the same reviewer, rules, VM, key proxy and
+# model guard as the review job in copilot-checks.yml, but its reviewers get
+# only reading tools (Read, Glob, Grep and the subagent tool). Nothing of the
+# change's may run next to the model, so there is no Go toolchain and no
+# module cache, the prompts tell the reviewers they can't run anything and
+# should say what they would want run, and the runner's own steps obey no file
+# in the change: not its .gitattributes (fetch-target.sh, prepare-review.sh),
+# not its agent config (prepare-review.sh, vm/run-job.sh), not a symlink.
+#
+# Started by hand for now, on a PR or a branch of this repo. It posts nothing:
+# the answer is the `read-review` artifact and the job summary, and the job
+# fails when the review doesn't count (review-gate.sh): a reviewer didn't
+# report back, the guard refused a request, or a tool that runs a program
+# came back with a result. The hostile-fixture input reviews a stand-in PR
+# built on the runner that tries what such a PR would (selftest/hostile.sh).
+#
+# Runs for Copilot PRs are unchanged: they keep the code-running review in
+# copilot-checks.yml.
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: PR number on this repo (or leave empty and give a branch)
+        type: string
+        default: ""
+      branch:
+        description: Branch on this repo with no PR, reviewed against the default branch
+        type: string
+        default: ""
+      hostile-fixture:
+        description: Review the hostile stand-in PR instead (ignores pr and branch)
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  review:
+    # As copilot-checks.yml's review job: the VM's tap, its firewall and this
+    # flake have run only on ubuntu-24.04.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Checkout factory
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          path: factory
+          persist-credentials: false
+
+      - name: Find the commits
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ inputs.pr }}
+          BRANCH: ${{ inputs.branch }}
+          FIXTURE: ${{ inputs.hostile-fixture }}
+        run: bash factory/.github/factory/read-target.sh
+
+      - name: Listen where the hostile fixture's .lfsconfig points
+        if: inputs.hostile-fixture
+        run: bash factory/.github/factory/selftest/hostile-check.sh listen
+
+      - name: Fetch the change
+        env:
+          URL: ${{ steps.find.outputs.url }}
+          HEAD_SHA: ${{ steps.find.outputs.head }}
+          TOKEN: ${{ github.token }}
+        run: bash factory/.github/factory/fetch-target.sh
+
+      - name: Prepare the context
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ steps.find.outputs.pr }}
+          BASE_SHA: ${{ steps.find.outputs.base }}
+          HEAD_SHA: ${{ steps.find.outputs.head }}
+          READ_ONLY: "true"
+          JOB: ${{ runner.temp }}/job
+        run: bash factory/.github/factory/prepare-review.sh
+
+      - name: Hand the checkout to the VM
+        env:
+          SRC: target
+          JOB: ${{ runner.temp }}/job
+          ROLE: review
+          READ_ONLY: "true"
+          TIMEOUT_MINUTES: "30"
+        run: bash factory/.github/factory/vm-job.sh
+
+      - name: Check what the runner did with the hostile fixture
+        if: inputs.hostile-fixture
+        env:
+          JOB: ${{ runner.temp }}/job
+        run: bash factory/.github/factory/selftest/hostile-check.sh check
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32
+
+      # The only step that sees the key, as in copilot-checks.yml.
+      - name: Start the model proxy
+        env:
+          FACTORY: ${{ github.workspace }}/factory
+          MODEL_UPSTREAM: https://api.anthropic.com
+          MODEL_API_KEY: ${{ secrets.MODEL_API_KEY }}
+        run: bash factory/.github/factory/proxy.sh
+
+      - name: Review in the VM
+        env:
+          FACTORY: ${{ github.workspace }}/factory
+          JOB: ${{ runner.temp }}/job
+          OUT: ${{ runner.temp }}/out
+          VM_TIMEOUT_MINUTES: "40"
+        run: bash factory/.github/factory/vm-run.sh
+
+      # Whether the review counts. The reason can hold words from the VM, so
+      # only plain characters of it are printed.
+      - name: Check the review counts
+        env:
+          OUT: ${{ runner.temp }}/out
+          READ_ONLY: "true"
+        run: |
+          gate=$(bash factory/.github/factory/review-gate.sh "$OUT")
+          why=$(jq -r '.why // "the reviewer gave no answer"' <<< "$gate" | tr -c "A-Za-z0-9 ._/,:()'\n-" '?')
+          {
+            echo "### Read-only review"
+            echo
+            if [ "$(jq -r .finished <<< "$gate")" = true ]; then
+              echo "The review counts: $(jq '.findings | length' "$OUT/findings.json") finding(s), in the \`read-review\` artifact."
+            else
+              echo "The review doesn't count: ${why}."
+            fi
+            echo
+            echo "Guard: $(jq -r '"\(.model_requests) requests forwarded, $\(.model_spent_usd) at list prices, refused \(.model_refused | tostring | gsub("[^A-Za-z0-9 :,{}\"-]"; "?"))"' "$OUT/cost.json"). The CLI's own count: \$$(jq -r '.total_cost_usd | numbers' "$OUT/cost.json")."
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$(jq -r .finished <<< "$gate")" != true ]; then
+            echo "::error::The review doesn't count: ${why}."
+            exit 1
+          fi
+
+      # The transcript never leaves the VM. The artifact holds the answer,
+      # the counters and meta.json, and anyone can download it on a public
+      # repo, which is fine for a review of this repo's own branches. Where
+      # reviews of other people's PRs go is the shadow phase's to settle.
+      - name: Upload the review
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: read-review
+          path: ${{ runner.temp }}/out/
+          if-no-files-found: ignore

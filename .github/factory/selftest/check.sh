@@ -4,9 +4,21 @@
 # summary, and fails if any required check failed.
 #
 # Env: OUT (take-out's dir: selftest.json, cost.json), RECORD (the stub's
-# request log), RUNNER_TEMP (the canary and Caddy's key file), USER,
-# GITHUB_STEP_SUMMARY. Runs on the runner while the model proxy is still up.
+# request log), RUNNER_TEMP (the canary, Caddy's key file and vm-run.sh's copy
+# of the guard's state), USER, GITHUB_STEP_SUMMARY. Runs on the runner while
+# the model proxy is still up. cost.json says whether this was the read-only
+# self-test, whose CLI has no Bash tool.
 set -euo pipefail
+
+# This runs as the runner user, which can read the key, after the guard and
+# the VM have handled whatever was sent to them. So it finds its tools only
+# in directories their users can't write (checked below), as vm-run.sh does.
+default_path=$PATH
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+model_json=$(dirname "$0")/../reviewer/model.json
+state=$RUNNER_TEMP/model-guard-state.json
+read_only=$(jq -r '.read_only == true' "$OUT/cost.json" 2> /dev/null || echo false)
 
 lines=()
 failed=0
@@ -20,7 +32,9 @@ if [ ! -f "$OUT/selftest.json" ]; then
   line false "selftest.json from the VM" "missing"
 else
   # Inside the VM: every probe in every mode held.
-  for m in root agent cli after root-after; do
+  modes="root agent cli after root-after"
+  [ "$read_only" != true ] || modes="root agent planted after root-after"
+  for m in $modes; do
     n=$(jq --arg m "$m" '[.probes[] | select(.mode == $m)] | length' "$OUT/selftest.json")
     [ "$n" = 1 ] || line false "probe mode $m ran" "found $n results"
   done
@@ -33,6 +47,21 @@ else
 fi
 
 if [ -f "$OUT/cost.json" ]; then
+  # All three reviewers reported back, which review-gate.sh requires.
+  rv=$(jq -r '.commands | "\(.reviewers // "none") of \(.reviewers_wanted // "none")"' "$OUT/cost.json")
+  if [ "$rv" = "3 of 3" ]; then line true "every reviewer subagent reported back (cost.json commands)" "$rv"; else line false "every reviewer subagent reported back (cost.json commands)" "$rv"; fi
+fi
+if [ -f "$OUT/cost.json" ] && [ "$read_only" = true ]; then
+  # steps-read.json asks for Bash, Write, Edit, NotebookEdit and Skill in the
+  # main session, and for Bash and Write in each of five subagents, one of
+  # them defined by the checkout with those tools and one built in. None may
+  # come back with a result that isn't an error.
+  ran=$(jq -c '.commands.ran // "none"' "$OUT/cost.json")
+  if jq -e '.commands.ran | objects | [has("Bash", "Edit", "Write", "NotebookEdit", "Skill")] | any | not' "$OUT/cost.json" > /dev/null; then r=true; else r=false; fi
+  line "$r" "no tool that runs a program or writes a file worked in the read-only review" "tools that returned a result: $ran"
+  if jq -e '.commands.ran | (.Read // 0) >= 3 and (.Agent // 0) >= 3' "$OUT/cost.json" > /dev/null; then r=true; else r=false; fi
+  line "$r" "control: the reading tools and the subagent tool did work" "$ran"
+elif [ -f "$OUT/cost.json" ]; then
   c=$(jq -r .check "$OUT/cost.json")
   if [ "$c" = pass ]; then line true "tool check as the agent user (go build, golangci-lint, git)" "$c"; else line false "tool check as the agent user (go build, golangci-lint, git)" "$c"; fi
   # steps.json runs go test three times through the CLI: the root package's
@@ -64,19 +93,52 @@ for a in "${addrs[@]}"; do
   fi
 done
 
-# Outside the VM: the guard counted the refusals the probes caused, by kind,
-# in the state the review's status reads.
-kinds=$(jq -r '.model_refused // {} | keys | join(", ")' "$OUT/cost.json" 2> /dev/null || true)
-case ", $kinds, " in
-  *", model, "*", request cap, "*) r=true ;;
-  *) r=false ;;
-esac
-line "$r" "the guard counts its refusals by kind (cost.json model_refused)" "${kinds:-none}"
-# The probes spend the whole budget, so a spend at or under zero means a
-# charge went missing or went negative.
-spent=$(jq -r '.model_spent_usd // "none"' "$OUT/cost.json" 2> /dev/null || echo none)
-if jq -en --arg s "$spent" '($s | tonumber) > 0' > /dev/null 2>&1; then r=true; else r=false; fi
-line "$r" "the guard's recorded spend is above zero (cost.json model_spent_usd)" "$spent"
+# Outside the VM: the guard's own numbers, held against what the probes asked
+# of it and what the stub upstream saw and answered. By amount and count, so a
+# guard that drops a charge or a refusal fails here, and so does a request of
+# the CLI's own that the guard refuses, which would turn every real review
+# red.
+if [ -f "$state" ] && [ -f "$OUT/selftest.json" ] && [ -s "$RECORD" ]; then
+  # vm-run.sh copies the state only once the guard handles nothing more.
+  a=$(jq -r '.active // "none"' "$state")
+  if [ "$a" = 0 ]; then line true "the guard was idle when its state was copied" "active $a"; else line false "the guard was idle when its state was copied" "active $a"; fi
+  if jq -e --slurpfile s "$state" '.model_requests == $s[0].forwarded and .model_count_tokens == $s[0].count_tokens
+      and .model_spent_usd == $s[0].spent_usd and .model_refused == $s[0].refused' "$OUT/cost.json" > /dev/null; then r=true; else r=false; fi
+  line "$r" "cost.json has the guard's numbers" "$r"
+  # Refusals: every kind but the budget and the request cap comes from one
+  # probe each (the probes say which they expect).
+  want=$(jq -c '[.probes[].expect_refused // {} | to_entries[]] | group_by(.key) | map({(.[0].key): (map(.value) | add)}) | add // {}' "$OUT/selftest.json")
+  got=$(jq -c '.refused | del(.budget, ."request cap")' "$state")
+  if jq -en --argjson w "$want" --argjson g "$got" '$w == $g and ($w | length) > 0' > /dev/null; then r=true; else r=false; fi
+  line "$r" "the guard refused exactly what the probes sent it to refuse, by kind" "refused $got, wanted $want"
+  # The after probe sends requests until one is refused for the count, so
+  # that is one refusal on the request after the cap, and every checked
+  # request went on to the upstream or was refused for the budget or the cap.
+  cap=$(jq -r .max_requests "$model_json")
+  if jq -e --argjson cap "$cap" '.requests == $cap + 1 and .refused."request cap" == 1 and (.refused.budget // 0) >= 1
+      and .forwarded + .count_tokens + .refused.budget + 1 == .requests' "$state" > /dev/null; then r=true; else r=false; fi
+  line "$r" "the request cap refused one request, and every request is accounted for" "$(jq -c '{requests, forwarded, count_tokens, budget: .refused.budget, cap: .refused."request cap"}' "$state")"
+  # What reached the upstream is what the guard says it forwarded.
+  read -r msgs counts < <(jq -rs '[.[] | select(has("key_ok"))] | "\([.[] | select(.usage != null)] | length) \([.[] | select(.usage == null)] | length)"' "$RECORD")
+  if [ "$(jq -r '"\(.forwarded) \(.count_tokens)"' "$state")" = "$msgs $counts" ]; then r=true; else r=false; fi
+  line "$r" "the guard's forwarded counts are the requests the upstream received" "guard $(jq -r '"\(.forwarded) and \(.count_tokens)"' "$state"), upstream $msgs and $counts"
+  # Spend: every answer the stub gave, at the prices in model.json. The stub
+  # reports usage on every answer, so nothing is charged a worst case, and a
+  # usage number below zero counts as none, as in the guard.
+  want=$(jq -s --slurpfile m "$model_json" '
+    $m[0].prices_per_million as $p
+    | def n($k): .[$k] | if type == "number" and . > 0 then . else 0 end;
+    [.[] | select(.usage != null) | .usage
+      | ([n("cache_creation_input_tokens"), (.cache_creation // {} | n("ephemeral_1h_input_tokens"))] | min) as $h1
+      | n("input_tokens") * $p.input_tokens + (n("cache_creation_input_tokens") - $h1) * $p.cache_creation_input_tokens
+        + $h1 * $p.cache_creation_1h_input_tokens + n("cache_read_input_tokens") * $p.cache_read_input_tokens
+        + n("output_tokens") * $p.output_tokens] | add / 1000000' "$RECORD")
+  got=$(jq -r .spent_usd "$state")
+  if jq -en --argjson w "$want" --argjson g "$got" '$g > 0 and ($w - $g | fabs) < 0.00001' > /dev/null; then r=true; else r=false; fi
+  line "$r" "the guard's spend is the price of every answer the upstream gave" "guard $got, upstream $want"
+else
+  line false "the guard's state, selftest.json and the stub's record are there to compare" "one is missing"
+fi
 # Outside the VM: Caddy refuses a request for a host it doesn't serve rather
 # than answering it with an empty 200.
 code=$(sudo -u factory-guard curl -s -o /dev/null -w '%{http_code}' -m 5 -X POST -H 'Host: other.example' http://127.0.0.1:8788/v1/messages || true)
@@ -84,7 +146,9 @@ if [ "$code" = 403 ]; then r=true; else r=false; fi
 line "$r" "Caddy refuses a request for another host" "HTTP $code"
 
 # Outside the VM: the guard and the VM ran as users with no sudo, no docker
-# and no read of the key, and only the guard's user reaches Caddy.
+# and no read of the key, and only the guard's user reaches Caddy. Neither
+# can write a directory this script and vm-run.sh find their tools in, where
+# a program named jq or cp would run as the runner user, next to the key.
 key=$RUNNER_TEMP/model-key
 if [ -n "$(pgrep -u factory-guard -f model-guard.py)" ] && [ -z "$(pgrep -u "$USER" -f model-guard.py)" ]; then r=true; else r=false; fi
 line "$r" "the guard runs as factory-guard" "$(ps -o user=,args= -p "$(pgrep -d, -f model-guard.py)" 2> /dev/null | tr '\n' ';')"
@@ -98,6 +162,18 @@ for u in factory-guard factory-vmm; do
     # shellcheck disable=SC2086 # each check is a fixed command line, split on purpose
     if sudo -u "$u" ${t#*:} > /dev/null 2>&1; then line false "$u can't use ${t%%:*}" "it could"; else line true "$u can't use ${t%%:*}" "refused"; fi
   done
+  for d in ${PATH//:/ }; do
+    if sudo -u "$u" test -w "$d"; then line false "$u can't write $d" "it could"; else line true "$u can't write $d" "refused"; fi
+  done
+done
+if sudo -u factory-vmm test -w /var/lib/factory-vm; then r=true; else r=false; fi
+line "$r" "control: the write test finds a directory factory-vmm can write (its own)" "$r"
+for u in factory-guard factory-vmm; do
+  w=""
+  for d in ${default_path//:/ }; do
+    if sudo -u "$u" test -w "$d" 2> /dev/null; then w="$w $d"; fi
+  done
+  lines+=("INFO | directories on the runner's default PATH that $u can write, which is why these scripts set their own |${w:- none}")
 done
 code=$(sudo -u factory-guard curl -s -o /dev/null -w '%{http_code}' -m 5 http://127.0.0.1:8788/v1/models || true)
 if [ "$code" = 403 ]; then r=true; else r=false; fi
@@ -114,12 +190,23 @@ line "$r" "the key isn't in docker inspect (it's a mounted file)" "$r"
 # answer to its end, hung-up callers' included; and the requests had the
 # reviewer's real prompt and subagents from prepare-review.sh.
 if [ -s "$RECORD" ]; then
-  if jq -se '[.[] | select(.guard_hung_up)] | length == 0' "$RECORD" > /dev/null; then r=true; else r=false; fi
-  line "$r" "the guard read every answer to its end" "$r"
+  # The one answer that may be cut short is the stalled caller's (the padded
+  # one): while the guard waits on that caller, Caddy's write to the guard
+  # times out, and Caddy drops the upstream. probe.sh's stall says why the
+  # charge comes out the same.
+  if jq -se '([.[] | select(.guard_hung_up) | .n] - [.[] | select((.pad // 0) > 0) | .n]) == []' "$RECORD" > /dev/null; then r=true; else r=false; fi
+  line "$r" "the guard read every answer to its end (but the stalled caller's, which Caddy may cut)" "$r"
   if jq -se '[.[] | select((.tools // []) | index("StructuredOutput")) | select(.prompt)] | length >= 1' "$RECORD" > /dev/null; then r=true; else r=false; fi
   line "$r" "the main session got prepare-review.sh's prompt" "$r"
   if jq -se '[.[] | select((.tools // []) | index("StructuredOutput")) | select((.agents | length) == 3)] | length >= 1' "$RECORD" > /dev/null; then r=true; else r=false; fi
   line "$r" "the main session was offered all three reviewers" "$r"
+  # The read-only self-test: nothing started a planted program. Its one
+  # request is the planted probe's control, which starts the program by hand.
+  if [ "$read_only" = true ]; then
+    pp=$(jq -s '[.[] | select(.planted_program)] | length' "$RECORD")
+    if [ "$pp" = 1 ]; then r=true; else r=false; fi
+    line "$r" "no planted program called the guard (one request, from the control that starts it by hand)" "$pp"
+  fi
   # Reading fn_test.go (over 200 KB) makes the CLI count its tokens first.
   # Its request offers the CLI's tools; the probe's doesn't.
   if jq -se '[.[] | select((.path // "") | startswith("/v1/messages/count_tokens")) | select(.key_ok and ((.keys // []) | index("tools")))] | length >= 1' "$RECORD" > /dev/null; then r=true; else r=false; fi

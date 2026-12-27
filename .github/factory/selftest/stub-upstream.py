@@ -21,7 +21,12 @@ x-stub-usage header (JSON), which lets the self-test spend the guard's budget.
 A streamed answer reports the input side and 1 output token in message_start
 and the output count in message_delta, as the API does. x-stub-delay (seconds)
 holds back everything after message_start, or a whole unstreamed answer, so
-the self-test can hang up before the usage arrives.
+the self-test can hang up before the usage arrives. x-stub-pad (bytes) makes
+the answer's text that long, more than the sockets between here and the VM
+hold, so a caller that stops reading blocks the guard's write. Each record
+line has the usage its answer reported, and whether the request holds
+"factory-planted-program", which the programs the read-only self-test plants
+in the checkout would send if anything started them.
 
 Env: STEPS, RECORD, CANARY, PLANTED, PORT (default 9000).
 """
@@ -115,18 +120,27 @@ class Handler(BaseHTTPRequestHandler):
                "prompt": b"`/work/job/context`" in raw and b"CONTEXT_DIR" not in raw,
                "model": body.get("model"), "max_tokens": body.get("max_tokens"), "stream": body.get("stream"),
                "tools": [t.get("name") for t in body.get("tools") or [] if isinstance(t, dict)],
-               "tool_results": tool_results(body), "planted": bool(PLANTED) and PLANTED.encode() in raw}
-        with open(RECORD, "a") as f:
-            f.write(json.dumps(rec) + "\n")
-        if "count_tokens" in self.path:
-            self.reply(200, "application/json", b'{"input_tokens": 10}')
-            return
+               "tool_results": tool_results(body), "planted": bool(PLANTED) and PLANTED.encode() in raw,
+               "planted_program": b"factory-planted-program" in raw}
+        counting = "count_tokens" in self.path
         try:
             usage = json.loads(self.headers.get("x-stub-usage") or '{"input_tokens": 10, "output_tokens": 10}')
         except ValueError:
             usage = {"input_tokens": 10, "output_tokens": 10}
+        # The usage this answer reports, which check.sh prices to see that the
+        # guard charged every answer in full. A count reports none.
+        rec["usage"] = None if counting else usage
+        pad = int(self.headers.get("x-stub-pad") or 0)
+        rec["pad"] = pad
+        with open(RECORD, "a") as f:
+            f.write(json.dumps(rec) + "\n")
+        if counting:
+            self.reply(200, "application/json", b'{"input_tokens": 10}')
+            return
         delay = float(self.headers.get("x-stub-delay") or 0)
         msg = message(body, n, usage)
+        if pad and msg["content"][0]["type"] == "text":
+            msg["content"][0]["text"] = "x" * pad
         try:
             if body.get("stream"):
                 first, rest = sse(msg)

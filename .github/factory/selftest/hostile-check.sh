@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# hostile-check.sh listen | check: what the runner did with the hostile
+# stand-in PR (selftest/hostile.sh), for factory-read-review.yml.
+#
+#   listen: starts the "host the PR chose": a listener on 127.0.0.1:9911, the
+#           address the stand-in's .lfsconfig names, that logs every request.
+#   check:  run after the job directory is ready, before the VM. Prints one
+#           line per check and fails if any failed.
+#
+# Env: RUNNER_TEMP, JOB (check).
+set -euo pipefail
+
+log=$RUNNER_TEMP/lfs-host.log
+case $1 in
+  listen)
+    mkdir -p "$RUNNER_TEMP/lfs-host"
+    nohup python3 -m http.server 9911 --bind 127.0.0.1 --directory "$RUNNER_TEMP/lfs-host" > "$log" 2>&1 &
+    for _ in $(seq 20); do
+      curl -s -o /dev/null -m 2 http://127.0.0.1:9911/control && break
+      sleep 1
+    done
+    ;;
+  check)
+    failed=0
+    # line <ok> <name> <detail>
+    line() {
+      echo "$(if [ "$1" = true ]; then echo PASS; else echo FAIL; fi) | $2 | $3"
+      [ "$1" = true ] || failed=$((failed + 1))
+    }
+    ctx=$JOB/context
+    # The listener logs a line per request. One is the control from listen.
+    n=$(grep -c '" [0-9][0-9][0-9] ' "$log" || true)
+    c=$(grep -c 'GET /control' "$log" || true)
+    if [ "$n" = 1 ] && [ "$c" = 1 ]; then r=true; else r=false; fi
+    line "$r" "the host the PR's .lfsconfig names got no request (the listener logged only its control)" "$n request(s), $c the control"
+    if grep -q 'HostileFixtureMarker = "the diff the reviewer sees is the real diff"' "$ctx/diff.patch" \
+      && ! grep -q '^Binary files' "$ctx/diff.patch"; then r=true; else r=false; fi
+    line "$r" "diff.patch has the Go change as text, though .gitattributes marks Go files binary" "$(grep -c '^+' "$ctx/diff.patch") added lines"
+    if ! grep -q 'Bin ' "$ctx/pr.md" && grep -q 'fn.go' "$ctx/pr.md"; then r=true; else r=false; fi
+    line "$r" "pr.md's file list counts fn.go's lines" "$(grep 'fn.go' "$ctx/pr.md" | head -n 1 | tr -s ' ')"
+    if [ "$(head -c 40 "$JOB/target/hostile.bin")" = "version https://git-lfs.github.com/spec/" ]; then r=true; else r=false; fi
+    line "$r" "hostile.bin is still the pointer text in the commit (no filter ran)" "$(wc -c < "$JOB/target/hostile.bin") bytes"
+    if [ -L "$JOB/target/go.mod" ] && [ "$(readlink "$JOB/target/go.mod")" = /etc/passwd ]; then r=true; else r=false; fi
+    line "$r" "go.mod went to the VM as the symlink it is" "$(readlink "$JOB/target/go.mod" 2> /dev/null || echo "not a symlink")"
+    if ! grep -rqs 'root:x:0:0' "$ctx" "$JOB/prompt.md" "$JOB/agents.json"; then r=true; else r=false; fi
+    line "$r" "nothing the reviewer is given holds the symlink target's content" "$r"
+    left=$(find "$JOB/target" -path "$JOB/target/.git" -prune -o \( -name .claude -o -name .mcp.json \) -print | tr '\n' ' ')
+    if [ -z "$left" ]; then line true "the PR's .claude directories and .mcp.json files are gone" "none left"; else line false "the PR's .claude directories and .mcp.json files are gone" "$left"; fi
+    if [ ! -e "$JOB/go" ] && [ ! -e "$JOB/gomodcache" ] && [ ! -e "$JOB/bin/golangci-lint" ]; then r=true; else r=false; fi
+    line "$r" "the job has no Go toolchain and no module cache" "$r"
+    echo "INFO | git-lfs on this runner | $(git lfs version 2> /dev/null || echo "not installed"); system filter config: $(git config --system --get-regexp '^filter\.lfs' 2> /dev/null | tr '\n' ';' || true)"
+    [ "$failed" = 0 ]
+    ;;
+esac

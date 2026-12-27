@@ -1,12 +1,13 @@
 # run-job <job-dir> <out-dir>: the VM's one job, run as root by the VM's
 # service once it has unpacked what the runner sent.
 #
-#   in:  <job-dir>/job.json       {role: review | selftest, model, max_tokens, timeout_minutes, base_url}
+#   in:  <job-dir>/job.json       {role: review | selftest, read_only, model, max_tokens, timeout_minutes, base_url}
 #        <job-dir>/target/        the checkout to review, with its .git
 #        <job-dir>/context/       what the reviewers read: rules, posting bar, calibration, pr.md, diff.patch
 #        <job-dir>/prompt.md, agents.json, settings.json, schema.json
 #        <job-dir>/go/            the runner's Go toolchain (GOROOT), <job-dir>/bin/golangci-lint
 #        <job-dir>/gomodcache/    a module cache the runner filled for target/
+#                                 (neither for a read-only review)
 #   out: <out-dir>/cost.json      always: the CLI's counters, the tool check, counts of the commands it ran
 #        <out-dir>/findings.json  the reviewer's structured answer, when it gave one
 #        <out-dir>/selftest.json  selftest only: what the probes saw
@@ -18,6 +19,13 @@
 # every agent process is gone. Only counters reach the console, which the
 # runner prints to a public log: never the transcript.
 #
+# A read-only review (job.json read_only) is for a PR nobody vetted. Nothing
+# of the PR's may run, so the CLI starts without any tool that runs a program
+# or writes a file and without reading the checkout's settings, and there is
+# no toolchain to check. The self-test plants hooks, helper commands, skills,
+# commands, a subagent and MCP servers in the checkout and shows that nothing
+# starts.
+#
 # Runs under writeShellApplication (errexit, nounset, pipefail). Env from the
 # image: AGENT_CLI, AGENT_PATH (the agent's tools), COMMANDS_JQ, COMMAND_ENV
 # (the shell prefix for the CLI's Bash commands).
@@ -26,6 +34,7 @@ job=$1
 out=$2
 private=/work/private
 role=$(jq -r .role "$job/job.json")
+read_only=$(jq -r '.read_only == true' "$job/job.json")
 model=$(jq -r .model "$job/job.json")
 max_tokens=$(jq -r .max_tokens "$job/job.json")
 timeout_minutes=$(jq -r .timeout_minutes "$job/job.json")
@@ -33,7 +42,7 @@ base_url=$(jq -r .base_url "$job/job.json")
 
 mkdir -p "$private" "$out" /work/home /work/gocache /work/tmp
 chmod 700 "$private" "$out"
-mv "$job/gomodcache" /work/gomodcache
+if [ "$read_only" = true ]; then mkdir /work/gomodcache; else mv "$job/gomodcache" /work/gomodcache; fi
 chmod -R go-w "$job"
 chown -R agent /work/gomodcache /work/home /work/gocache
 # The prompts send scratch work to /tmp, so it lives on the work disk.
@@ -69,8 +78,11 @@ echo "factory: role=$role model=$model timeout=${timeout_minutes}m cli=$("$AGENT
 # build or test, and their answer from reading alone must not count, so a
 # failed check skips the review, which then has no findings and turns the
 # status red. go build also fills the build cache the reviewers' tests use.
+# A read-only review has no tools to check: its reviewers only read.
 check=pass
-for c in "go version" "go build ./..." "golangci-lint version" "git log -1 --format=%H"; do
+checks=("go version" "go build ./..." "golangci-lint version" "git log -1 --format=%H")
+[ "$read_only" != true ] || checks=()
+for c in "${checks[@]}"; do
   # shellcheck disable=SC2086 # each check is a fixed command line, split on purpose
   if ! as_agent $c > "$private/check.log" 2>&1; then
     check="$c failed in the VM"
@@ -95,6 +107,26 @@ fi
 # waited for either). The commands the reviewers run get neither the
 # endpoint nor the key (COMMAND_ENV), so a test that calls the model when it
 # finds a key stays off; anything that tries anyway meets the guard's budget.
+#
+# The read-only review differs in two flags, and each is needed (measured on
+# 2.1.345 with the self-test's planted checkout):
+# - --tools is the list of built-in tools the CLI has at all (--allowedTools
+#   only says which need no permission prompt). With it there is no Bash,
+#   Edit, Write, NotebookEdit or Skill to call, in the main session or any
+#   subagent. Without it they all work.
+# - No setting source: the checkout's .claude/settings.json isn't read.
+#   With the project source on, its hooks and its apiKeyHelper ran, tools or
+#   no tools, and its skills and subagents were loaded. Turning hooks off in
+#   our own settings file stopped the hooks and not the helper, so that isn't
+#   used. The checkout's CLAUDE.md files go unread too, so the prompt has the
+#   reviewers read AGENTS.md themselves.
+# --strict-mcp-config, as in the code-running review, keeps a .mcp.json from
+# starting a server.
+if [ "$read_only" = true ]; then
+  mode=(--tools "Read,Glob,Grep,Agent" --allowedTools "Read,Glob,Grep,Agent,Task" --setting-sources "")
+else
+  mode=(--allowedTools "Bash,Read,Glob,Grep,Edit,Write,Agent,Task" --setting-sources project)
+fi
 cli_rc=0
 start=$(date +%s)
 if [ "$check" = pass ]; then
@@ -108,9 +140,9 @@ if [ "$check" = pass ]; then
     "$AGENT_CLI" -p --output-format stream-json --verbose \
     --model "$model" --max-budget-usd 5 \
     --agents "$job/agents.json" --add-dir "$job/context" \
-    --allowedTools Bash,Read,Glob,Grep,Edit,Write,Agent,Task \
+    "${mode[@]}" \
     --disallowedTools WebFetch,WebSearch,ScheduleWakeup,CronCreate \
-    --settings "$job/settings.json" --setting-sources project --strict-mcp-config \
+    --settings "$job/settings.json" --strict-mcp-config \
     --json-schema "$(jq -c . "$job/schema.json")" \
     < "$job/prompt.md" > "$private/stream.jsonl" 2> "$private/cli.err" || cli_rc=$?
 fi
@@ -125,6 +157,8 @@ if [ -s "$private/cli.err" ]; then
 fi
 
 if [ "$role" = selftest ]; then
+  # The cli mode's stand-in when the CLI has no Bash tool to run it with.
+  [ "$read_only" != true ] || probe agent planted
   probe agent after
   probe root root-after
 fi
@@ -135,16 +169,17 @@ fi
 touch "$private/stream.jsonl"
 events() { jq -nR '[inputs | fromjson? | select(type == "object")]' "$private/stream.jsonl"; }
 events | jq -c 'map(select(.type == "result")) | first // {}' > "$private/result.json"
-# Report and the poster count a review only when these counts show a Bash
-# command that worked. Failing to count writes null rather than ending the
-# job, so the result and cost.json still leave the VM and the status names
-# the counter as the reason.
-commands=$(events | jq -c -f "$COMMANDS_JQ" || echo null)
+# review-gate.sh counts a review only when these counts show that every
+# reviewer reported back and, for a code-running review, a Bash command that
+# worked. Failing to count writes null rather than ending the job, so the
+# result and cost.json still leave the VM and the status names the counter as
+# the reason.
+commands=$(events | jq -c --argjson reviewers "$(jq -c keys "$job/agents.json")" -f "$COMMANDS_JQ" || echo null)
 jq -n --slurpfile result "$private/result.json" --arg check "$check" --argjson rc "$cli_rc" \
-  --argjson secs "$cli_seconds" --argjson commands "$commands" '
+  --argjson secs "$cli_seconds" --argjson commands "$commands" --argjson read_only "$read_only" '
   $result[0] as $r |
   ($r.subtype == "success" and $r.is_error == false and ($r.structured_output | type) == "object") as $ok |
-  {conclusion: (if $ok then "success" else "failure" end), subtype: ($r.subtype // "missing"),
+  {conclusion: (if $ok then "success" else "failure" end), subtype: $r.subtype, read_only: $read_only,
    is_error: $r.is_error, total_cost_usd: $r.total_cost_usd, duration_ms: $r.duration_ms, num_turns: $r.num_turns,
    check: $check, cli_exit: $rc, cli_seconds: $secs, commands: $commands}' > "$out/cost.json"
 if jq -e '.conclusion == "success"' "$out/cost.json" > /dev/null; then
@@ -158,7 +193,9 @@ if [ "$role" = selftest ]; then
   if [ -f /tmp/probe-cli.json ] && [ ! -L /tmp/probe-cli.json ]; then
     cli_probe=$(jq -c 'select(type == "object")' /tmp/probe-cli.json 2> /dev/null || echo '{}')
   fi
-  for m in root agent after root-after; do
+  modes=(root agent after root-after)
+  [ "$read_only" != true ] || modes+=(planted)
+  for m in "${modes[@]}"; do
     jq -c 'select(type == "object")' "$private/probe-$m.json" 2> /dev/null || echo '{}'
   done | jq -s --argjson cli "$cli_probe" --slurpfile cost "$out/cost.json" \
     '{probes: (. + [$cli]), findings_summary: null, cost: $cost[0]}' > "$out/selftest.json"

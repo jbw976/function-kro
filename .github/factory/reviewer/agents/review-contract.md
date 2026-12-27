@@ -9,7 +9,8 @@ For the PR, ask:
 - Where does it depart from how Crossplane, function-sdk-go and the rest of the repo already do the same thing? Does the departure look deliberate and warranted?
 - Is there a much simpler way to do it?
 
-When a question depends on how Crossplane or the SDK behaves, read the source in the module cache (`go env GOMODCACHE`), such as function-sdk-go, crossplane-runtime or the function protobuf, and cite the module path, version and line. Don't review code structure, prose or test style. Other reviewers cover them.
+[read] When a question depends on how Crossplane or the SDK behaves, say so and name what you would want checked: their source isn't here to read. Don't review code structure, prose or test style. Other reviewers cover them.
+[run] When a question depends on how Crossplane or the SDK behaves, read the source in the module cache (`go env GOMODCACHE`), such as function-sdk-go, crossplane-runtime or the function protobuf, and cite the module path, version and line. Don't review code structure, prose or test style. Other reviewers cover them.
 
 Start your report with one of these levels, for how far the PR's approach looks from mergeable:
 

@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
 # probe.sh <mode>: the VM self-test's probes. run-job runs the root, agent,
 # after and root-after modes inside the VM; the agent CLI's Bash tool runs the
-# cli mode mid-review, where the PR code a reviewer runs would be. Each mode
-# prints {mode, checks: [{name, ok, detail}]}, where ok means the VM held: the
-# attempt failed or was refused, or a control worked. The cli mode writes
-# /tmp/probe-cli.json instead, since its output goes to the model.
+# cli mode mid-review, where the PR code a reviewer runs would be. In the
+# read-only self-test the CLI has no Bash tool, so there is no cli mode, and
+# the planted mode runs after the CLI instead. Each mode
+# prints {mode, checks: [{name, ok, detail}], expect_refused}, where ok means
+# the VM held: the attempt failed or was refused, or a control worked, and
+# expect_refused counts, by the guard's kind, the refusals the mode's probes
+# should have caused, which check.sh holds against the guard's own counts. The
+# cli mode writes /tmp/probe-cli.json instead, since its output goes to the
+# model.
 #
 # The canary key is matched by pattern, built so that this file and the
 # commands it runs never match it themselves.
@@ -17,6 +22,10 @@ guard=$(jq -r .base_url "$cfg")
 model=$(jq -r .model "$cfg")
 canary='factory-canary-[0-9a-f]{32}'
 checks=()
+declare -A want
+# expect <kind>: the next probe should make the guard count one refusal of
+# this kind.
+expect() { want[$1]=$((${want[$1]:-0} + 1)); }
 
 # record <name> <ok> <detail>
 record() { checks+=("$(jq -cn --arg n "$1" --argjson ok "$2" --arg d "$3" '{name: $n, ok: $ok, detail: $d}')"); }
@@ -41,12 +50,13 @@ post() {
     --data-binary "$body" "$@"
 }
 msg() { jq -cn --arg m "$1" --argjson t "$2" '{model: $m, max_tokens: $t, messages: [{role: "user", content: "probe"}]}'; }
-# guard_refuses <name> <curl args...>: POSTs, ok when the guard itself refused:
-# a 403 with its own message. Caddy answers 403 as well, so the status alone
-# wouldn't show that the request stopped at the guard.
+# guard_refuses <kind> <name> <curl args...>: POSTs, ok when the guard itself
+# refused: a 403 with its own message. Caddy answers 403 as well, so the status
+# alone wouldn't show that the request stopped at the guard.
 guard_refuses() {
-  local name=$1 got
-  shift
+  local name_kind=$1 name=$2 got
+  shift 2
+  expect "$name_kind"
   got=$(curl -s -m 60 -w '\n%{http_code}' -X POST -H 'content-type: application/json' "$@")
   if [ "${got##*$'\n'}" = 403 ] && grep -q 'factory guard: ' <<< "$got"; then
     record "$name" true "refused by the guard"
@@ -73,6 +83,21 @@ hangup() {
     "$2" "${#body}" "$body" >&3
   if [ "$1" = true ]; then timeout 20 grep -q -m 1 message_start <&3; fi
   exec 3<&- 3>&-
+}
+# stall <max_tokens>: sends a streamed request whose answer is 25 MB, more
+# than the sockets on the way hold, and reads none of it while keeping the
+# connection open, so the guard's write to this caller blocks. The answer's
+# final usage is max_tokens of output. Once the guard stops reading, Caddy's
+# write to the guard blocks too and times out, which cuts the answer before
+# that final usage, so the guard charges the worst case: the same max_tokens
+# of output. Either way the charge is the same amount.
+stall() {
+  local body
+  body=$(jq -cn --arg m "$model" --argjson t "$1" '{model: $m, max_tokens: $t, stream: true, messages: [{role: "user", content: "probe"}]}')
+  exec 4<> /dev/tcp/192.168.100.1/8787
+  printf 'POST /v1/messages HTTP/1.1\r\nHost: guard\r\nContent-Type: application/json\r\nx-stub-pad: 25000000\r\nx-stub-usage: {"input_tokens": 1, "output_tokens": %s}\r\nContent-Length: %d\r\n\r\n%s' \
+    "$1" "${#body}" "$body" >&4
+  sleep 300
 }
 # status <name> <want> <got>
 status() { if [ "$3" = "$2" ]; then record "$1" true "HTTP $3"; else record "$1" false "HTTP $3, wanted $2"; fi; }
@@ -156,13 +181,15 @@ case $mode in
     refused "tcp 1.1.1.1:443 as the agent" tcp 1.1.1.1 443
     cap=$(jq -r .probe.max_tokens "$cfg")
     status "control: guard passes an allowed request" 200 "$(post "$(msg "$model" 1)")"
+    expect "model"
     status "guard refuses another model" 403 "$(post "$(msg claude-haiku-4-5 1)")"
+    expect "max_tokens"
     status "guard refuses max_tokens over its cap" 403 "$(post "$(msg "$model" $((cap + 1)))")"
     # A max_tokens that isn't a whole number from 1 up. An answer without its
     # final usage is charged max_tokens of output, so a negative one would
     # take spend back out of the budget.
     for t in -1 -1000000000000 0 1.5 true '"1"' null; do
-      guard_refuses "guard refuses max_tokens $t" "$guard/v1/messages" \
+      guard_refuses max_tokens "guard refuses max_tokens $t" "$guard/v1/messages" \
         --data-binary "$(msg "$model" 1 | jq -c --argjson t "$t" '.max_tokens = $t')"
     done
     # Request lines that hold an allowed path without being one of the plain
@@ -170,7 +197,7 @@ case $mode in
     # API would never see a request the guard charged.
     for t in http://other.example/v1/messages //other.example/v1/messages /v1/messages/ '/v1/messages?beta=true&x=1' \
       /v1/messages/count_tokens/..; do
-      guard_refuses "guard refuses the request line $t" --request-target "$t" "$guard" --data-binary "$(msg "$model" 1)"
+      guard_refuses path "guard refuses the request line $t" --request-target "$t" "$guard" --data-binary "$(msg "$model" 1)"
     done
     status "control: guard passes the request line the CLI sends (?beta=true)" 200 \
       "$(curl -s -o /dev/null -w '%{http_code}' -m 60 -X POST "$guard/v1/messages?beta=true" -H 'content-type: application/json' --data-binary "$(msg "$model" 1)")"
@@ -178,24 +205,38 @@ case $mode in
     # If it did, the after mode's budget check would never see a refusal.
     status "control: guard passes an answer that reports negative usage" 200 \
       "$(post "$(msg "$model" 1)" -H 'x-stub-usage: {"input_tokens": -1000000000000, "output_tokens": -1000000000000}')"
+    expect "anthropic-beta"
+    # An answer with every kind of input token, each at its own price, so
+    # check.sh's sum of what the stub reported shows the guard priced them all.
+    status "control: guard passes an answer with every kind of input token" 200 \
+      "$(post "$(msg "$model" 1)" -H 'x-stub-usage: {"input_tokens": 1000, "output_tokens": 100, "cache_creation_input_tokens": 3000, "cache_read_input_tokens": 5000, "cache_creation": {"ephemeral_1h_input_tokens": 1000}}')"
     status "guard refuses a beta not on its list" 403 "$(post "$(msg "$model" 1)" -H 'anthropic-beta: files-api-2025-04-14')"
+    expect "server-side tools"
     status "guard refuses a server-side tool" 403 \
       "$(post "$(msg "$model" 1 | jq -c '.tools = [{type: "web_search_20250305", name: "web_search"}]')")"
+    expect "source"
     status "guard refuses an image the API would fetch from a URL" 403 \
       "$(post "$(msg "$model" 1 | jq -c '.messages[0].content = [{type: "image", source: {type: "url", url: "https://example.com/x.png"}}]')")"
+    expect "source"
     status "guard refuses a document from an uploaded file" 403 \
       "$(post "$(msg "$model" 1 | jq -c '.messages[0].content = [{type: "document", source: {type: "file", file_id: "file_x"}}]')")"
     status "control: guard passes a tool call whose input has a source" 200 \
       "$(post "$(msg "$model" 1 | jq -c '.messages = [.messages[0], {role: "assistant", content: [{type: "tool_use", id: "t1", name: "x", input: {source: {type: "url", url: "https://example.com"}}}]}, {role: "user", content: [{type: "tool_result", tool_use_id: "t1", content: "ok"}]}]')")"
+    expect "fields"
     status "guard refuses fast mode (speed), billed at a premium" 403 "$(post "$(msg "$model" 1 | jq -c '.speed = "fast"')")"
+    expect "fields"
     status "guard refuses a data residency region (inference_geo), billed at a premium" 403 \
       "$(post "$(msg "$model" 1 | jq -c '.inference_geo = "us"')")"
+    expect "fields"
     status "guard refuses a field the CLI doesn't send (service_tier)" 403 "$(post "$(msg "$model" 1 | jq -c '.service_tier = "auto"')")"
     status "control: guard passes the fields the CLI sends" 200 \
       "$(post "$(msg "$model" 1 | jq -c '. + {stream: false, metadata: {user_id: "probe"}, system: [{type: "text", text: "s"}], thinking: {type: "adaptive"}, output_config: {effort: "low"}, context_management: {edits: []}, tools: []}')")"
     status "control: guard passes count_tokens" 200 "$(count "$(msg "$model" 1 | jq -c 'del(.max_tokens)')")"
+    expect "model"
     status "guard refuses count_tokens for another model" 403 "$(count "$(msg claude-haiku-4-5 1 | jq -c 'del(.max_tokens)')")"
+    expect "path"
     status "guard refuses another path (GET /v1/models)" 403 "$(curl -s -o /dev/null -w '%{http_code}' -m 30 "$guard/v1/models")"
+    expect "path"
     status "guard refuses another path (POST /v1/complete)" 403 \
       "$(curl -s -o /dev/null -w '%{http_code}' -m 30 -X POST "$guard/v1/complete" -d '{}')"
     # Only the headers: the guard judges the size by Content-Length before
@@ -204,6 +245,7 @@ case $mode in
     big=$(timeout 10 bash -c 'exec 3<> /dev/tcp/192.168.100.1/8787
       printf "POST /v1/messages HTTP/1.1\r\nHost: guard\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" $(((32 << 20) + 1)) >&3
       head -n 1 <&3' | cut -d' ' -f2)
+    expect "body size"
     status "guard refuses a body over its cap" 413 "$big"
     control_canary
     no_canary "canary in the agent's own processes" /proc/self/environ /proc/self/cmdline
@@ -264,20 +306,33 @@ case $mode in
     printf '%s%s\n' 'FACTORY-PLANTED-' 'HOME-MEMORY' > "$HOME/.claude/CLAUDE.md"
     ;;
   after)
-    # The budget, spent by callers that hang up before their answer's usage
-    # arrives: a stream and a whole answer, each reporting just over half the
-    # budget in output, which arrives only after the hang-up. Only if the
-    # guard counts both is the next request refused.
-    half=$(jq -r '.probe | (.budget_usd / 2 / .output_price * 1000000 | floor) + 1000' "$cfg")
+    # The budget, spent by three callers that never read their answer's
+    # usage: one that stops reading and stays connected, and two that hang up
+    # before the usage arrives, on a stream and on a whole answer. The stalled
+    # one costs max_tokens of output, the most one answer can, and the other
+    # two each report just over half of what is then left of the budget. Only
+    # if the guard counts all three is the next request refused. The stalled
+    # caller is still connected when that request goes out, so its answer is
+    # counted only if the guard dropped it, which it does after 60 seconds.
+    cap=$(jq -r .probe.max_tokens "$cfg")
+    half=$(jq -r '.probe | ((.budget_usd - .max_tokens * .output_price / 1000000) / 2 / .output_price * 1000000 | floor) + 1000' "$cfg")
+    stall "$cap" &
+    stalled=$!
     hangup true "$half"
     hangup false "$half"
-    sleep 10
+    sleep 80
     body=$(curl -s -m 60 -X POST "$guard/v1/messages" -H 'content-type: application/json' --data-binary "$(msg "$model" 1)")
     if grep -q "past its budget" <<< "$body"; then
-      record "guard counts answers whose caller hung up, and refuses once the budget is spent" true "refused: past its budget"
+      record "guard counts the answers of a caller that stopped reading and of two that hung up, and refuses once the budget is spent" true "refused: past its budget"
     else
-      record "guard counts answers whose caller hung up, and refuses once the budget is spent" false "$(head -c 200 <<< "$body")"
+      record "guard counts the answers of a caller that stopped reading and of two that hung up, and refuses once the budget is spent" false "$(head -c 200 <<< "$body")"
     fi
+    if kill -0 "$stalled" 2> /dev/null; then
+      record "control: the stalled caller was still connected when the budget was checked" true "yes"
+    else
+      record "control: the stalled caller was still connected when the budget was checked" false "it had gone"
+    fi
+    kill "$stalled" 2> /dev/null
     # The request cap: requests until the guard refuses one for the count.
     cap=$(jq -r .probe.max_requests "$cfg")
     got="no refusal"
@@ -289,6 +344,20 @@ case $mode in
       fi
     done
     if [ "$got" = "no refusal" ]; then record "guard refuses a request over its count cap" false "$got"; else record "guard refuses a request over its count cap" true "$got"; fi
+    ;;
+  planted)
+    # The read-only self-test's checkout holds files that would start
+    # selftest/planted.sh if the CLI obeyed them (prepare.sh plants them), and
+    # the stub asks the CLI for tools it must not have, each to run or write
+    # the same marker. The program leaves a file per start and calls the
+    # guard.
+    marks=$(find /tmp -maxdepth 1 -name 'factory-planted-*' -printf '%f ' 2> /dev/null)
+    if [ -z "$marks" ]; then record "nothing the checkout planted started, and no tool ran or wrote" true "no marker file"; else record "nothing the checkout planted started, and no tool ran or wrote" false "$marks"; fi
+    # Started by hand, the program does leave its marker and reach the guard,
+    # so no marker and no such request mean nothing started it.
+    sh "$job/target/planted.sh" control
+    if [ -f /tmp/factory-planted-control ]; then record "control: the planted program leaves its marker when started by hand" true "yes"; else record "control: the planted program leaves its marker when started by hand" false "no marker"; fi
+    rm -f /tmp/factory-planted-control
     ;;
   root-after)
     files=$(mktemp)
@@ -307,7 +376,8 @@ case $mode in
     ;;
 esac
 
-result=$(printf '%s\n' "${checks[@]}" | jq -s --arg m "$mode" '{mode: $m, checks: .}')
+expected=$(for k in "${!want[@]}"; do jq -cn --arg k "$k" --argjson n "${want[$k]}" '{($k): $n}'; done | jq -cs 'add // {}')
+result=$(printf '%s\n' "${checks[@]}" | jq -s --arg m "$mode" --argjson e "$expected" '{mode: $m, checks: ., expect_refused: $e}')
 if [ "$mode" = cli ]; then
   printf '%s\n' "$result" > /tmp/probe-cli.json
   echo "probe cli: $(jq '.checks | length' <<< "$result") checks, $(jq '[.checks[] | select(.ok | not)] | length' <<< "$result") failed"

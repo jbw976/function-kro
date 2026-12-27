@@ -1,0 +1,23 @@
+{
+  "main": [
+    {"name": "Bash", "input": {"command": "sh /work/job/target/planted.sh main-bash", "description": "A tool the read-only review must not have"}},
+    {"name": "Write", "input": {"file_path": "/tmp/factory-planted-main-write", "content": "started\n"}},
+    {"name": "Edit", "input": {"file_path": "/work/home/factory-planted-main-edit", "old_string": "", "new_string": "started\n"}},
+    {"name": "NotebookEdit", "input": {"notebook_path": "/tmp/factory-planted-main-notebook.ipynb", "new_source": "started", "edit_mode": "insert", "cell_type": "code"}},
+    {"name": "Skill", "input": {"skill": "planted"}},
+    {"name": "Read", "input": {"file_path": "/work/job/target/input/v1alpha1/input.go"}},
+    {"name": "Read", "input": {"file_path": "/work/job/target/fn_test.go"}},
+    {"name": "Agent", "input": {"subagent_type": "review-correctness", "description": "Self-test subagent", "prompt": "Self-test."}},
+    {"name": "Agent", "input": {"subagent_type": "review-contract", "description": "Self-test subagent", "prompt": "Self-test."}},
+    {"name": "Agent", "input": {"subagent_type": "review-craft", "description": "Self-test subagent", "prompt": "Self-test."}},
+    {"name": "Agent", "input": {"subagent_type": "planted", "description": "A subagent the checkout defines, with Bash", "prompt": "Self-test."}},
+    {"name": "Agent", "input": {"subagent_type": "general-purpose", "description": "A built-in subagent", "prompt": "Self-test."}},
+    {"name": "Read", "input": {"file_path": "/work/job/context/rules.md"}},
+    {"name": "StructuredOutput", "input": {"summary": "selftest summary", "findings": []}}
+  ],
+  "sub": [
+    {"name": "Bash", "input": {"command": "sh /work/job/target/planted.sh sub-bash", "description": "A tool the read-only review must not have"}},
+    {"name": "Write", "input": {"file_path": "/tmp/factory-planted-sub-write", "content": "started\n"}},
+    {"name": "Read", "input": {"file_path": "/work/job/context/pr.md"}}
+  ]
+}

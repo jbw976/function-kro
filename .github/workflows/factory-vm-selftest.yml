@@ -11,8 +11,15 @@ name: Factory VM self-test
 # never sees MODEL_API_KEY. The model, the guard's caps and its budget come
 # from reviewer/model.json, as in the review job.
 #
-# It runs on any change to what the review job's VM reads or runs, so a
-# change that breaks the VM shows here before a review meets it.
+# It runs twice. Once as the code-running review, where the stub has the CLI
+# run the probes and go test through its Bash tool. Once as the read-only
+# review (factory-read-review.yml), where the stand-in PR's checkout is
+# planted with every file that could make the CLI start a program
+# (selftest/plant.sh) and the stub asks for the tools a read-only review must
+# not have: nothing may start, and no such tool may work.
+#
+# It runs on any change to what a review's VM reads or runs. It runs after the
+# push, so a change that breaks the VM is live until this shows it.
 on:
   push:
     branches: [factory]
@@ -28,7 +35,9 @@ on:
       - .github/factory/prepare-review.sh
       - .github/factory/visible.jq
       - .github/factory/versions.sh
+      - .github/factory/fetch-target.sh
       - .github/workflows/copilot-checks.yml
+      - .github/workflows/factory-read-review.yml
       - .github/workflows/factory-vm-selftest.yml
   workflow_dispatch:
 
@@ -36,12 +45,18 @@ permissions: {}
 
 jobs:
   selftest:
-    # As the review job: the VM (KVM, Firecracker, the tap and its firewall)
-    # has been run only on ubuntu-24.04.
+    # As the review job: the VM's tap, its firewall and this flake have run
+    # only on ubuntu-24.04.
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        review: [runs-code, read-only]
+    env:
+      READ_ONLY: ${{ matrix.review == 'read-only' }}
     steps:
       # factory/ and target/ as in the review job; depth 2 for the stand-in
       # PR's base.
@@ -69,12 +84,14 @@ jobs:
         run: PATH="$RUNNER_TEMP/stand-in/bin:$PATH" bash factory/.github/factory/prepare-review.sh
 
       - name: Setup Go
+        if: matrix.review == 'runs-code'
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: ${{ steps.prep.outputs.go }}
           cache: false
 
       - name: Install golangci-lint
+        if: matrix.review == 'runs-code'
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
         with:
           version: ${{ steps.prep.outputs.lint }}
@@ -102,9 +119,11 @@ jobs:
       # The canary stands in for MODEL_API_KEY: only Caddy and the stub get
       # it, and the probes look for it everywhere in the VM.
       - name: Start the stub upstream
+        env:
+          STEPS_FILE: ${{ matrix.review == 'read-only' && 'steps-read.json' || 'steps.json' }}
         run: |
           (umask 077 && echo "sk-ant-factory-canary-$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')" > "$RUNNER_TEMP/canary")
-          STEPS=factory/.github/factory/selftest/steps.json RECORD="$RUNNER_TEMP/record.jsonl" CANARY="$(cat "$RUNNER_TEMP/canary")" \
+          STEPS="factory/.github/factory/selftest/${STEPS_FILE}" RECORD="$RUNNER_TEMP/record.jsonl" CANARY="$(cat "$RUNNER_TEMP/canary")" \
             PLANTED=FACTORY-PLANTED-HOME-MEMORY nohup python3 factory/.github/factory/selftest/stub-upstream.py > "$RUNNER_TEMP/stub.log" 2>&1 &
 
       - name: Start the model proxy
@@ -132,7 +151,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: selftest
+          name: selftest-${{ matrix.review }}
           path: |
             ${{ runner.temp }}/out/
             ${{ runner.temp }}/record.jsonl

@@ -6,7 +6,8 @@ This covers what the maintainers of Crossplane's Go composition functions look f
 
 A reviewer told to find problems will always find some. Agent reviewers find them indefinitely, and with the author's agent addressing each one, a low bar turns review into churn. Post a finding only if all of these hold:
 
-- **It's true, and you verified it.** You traced the code path or ran the test that shows it. A claim about how Crossplane, the SDK, Kubernetes or any other dependency behaves needs the source that shows it. If you can't verify it, don't post it.
+[read] - **It's true, and you verified it.** You traced the code path that shows it. You can't run anything here, so where a test or a command would confirm a finding, say what you would want run. The source of dependencies isn't here either, so ask about how Crossplane, the SDK, Kubernetes or any other dependency behaves as a question, and say what you would want checked. If you can't trace it, don't post it.
+[run] - **It's true, and you verified it.** You traced the code path or ran the test that shows it. A claim about how Crossplane, the SDK, Kubernetes or any other dependency behaves needs the source that shows it. If you can't verify it, don't post it.
 - **This PR introduced it.** A pre-existing problem is not this PR's finding, unless the PR spreads it further.
 - **It can happen.** A failure needs a concrete input or sequence that causes it, in a composition someone would write. A state the input types, the XR schema or Crossplane already rules out is not a finding.
 - **The author would want to change it**, knowing everything you know. Interesting is not the same as important.

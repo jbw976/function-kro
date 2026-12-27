@@ -28,3 +28,17 @@ jq --arg a "$anthropic" --arg g "$github" --arg r "$runner" --slurpfile m "$revi
   "$JOB/job.json" > "$JOB/job.tmp"
 mv "$JOB/job.tmp" "$JOB/job.json"
 jq . "$JOB/job.json"
+
+# The read-only self-test. stand-in.sh planted agent config in the PR, and
+# prepare-review.sh must have removed all of it. It is then planted again in
+# the VM's copy, so what the VM shows is that the CLI's own flags hold when
+# that removal misses something.
+if [ "$(jq -r '.read_only == true' "$JOB/job.json")" = true ]; then
+  left=$(find "$JOB/target" -path "$JOB/target/.git" -prune -o \( -name .claude -o -name .mcp.json \) -print)
+  if [ -n "$left" ]; then
+    echo "::error::prepare-review.sh left agent config in the checkout: $(tr '\n' ' ' <<< "$left")"
+    exit 1
+  fi
+  echo "prepare-review.sh removed the planted .claude directories and .mcp.json files"
+  bash "$FACTORY/.github/factory/selftest/plant.sh" "$JOB/target" "$(jq -r .model "$reviewer/model.json")"
+fi

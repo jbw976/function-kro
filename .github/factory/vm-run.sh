@@ -11,6 +11,17 @@
 # read the key or reach Caddy, so a way out of the VM lands there.
 set -euo pipefail
 
+# This script runs as the runner user, which can read the key, and part of it
+# runs after the guard and the VM have handled whatever a PR sent them. The
+# hosted image's default PATH has directories any user can write, so a way
+# out of the VM or the guard could leave a program named jq or cp there for
+# this script to run. From here on tools come only from directories those
+# users can't write (the self-test checks that they can't).
+# nix is found first, before anything of the VM's runs: its installer puts it
+# on PATH through a profile, and it resolves to a file in the read-only store.
+nix=$(readlink -f "$(command -v nix)")
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
 sudo useradd --system --no-create-home --shell /usr/sbin/nologin factory-vmm
 
 # KVM: modelplane's udev rule, with --settle so the check doesn't race it.
@@ -38,7 +49,7 @@ sudo iptables -I INPUT 1 -i vm0 -j DROP
 sudo iptables -I INPUT 1 -i vm0 -p tcp -d 192.168.100.1 --dport 8787 -j ACCEPT
 
 echo "::group::nix build the VM"
-nix build "$FACTORY/.github/factory/vm#nixosConfigurations.agent.config.microvm.declaredRunner" -o "$RUNNER_TEMP/vmrun"
+"$nix" build "$FACTORY/.github/factory/vm#nixosConfigurations.agent.config.microvm.declaredRunner" -o "$RUNNER_TEMP/vmrun"
 echo "::endgroup::"
 
 # The VM's service finds the job disk by its first member, factory-in. The
@@ -56,18 +67,34 @@ microvm_run=$(readlink -f "$RUNNER_TEMP/vmrun")/bin/microvm-run
 
 # Everything from the VM prints with workflow commands stopped, under a token
 # the VM never sees, so nothing it prints acts on this run. Firecracker logs
-# a flood of harmless MissingAddressRange port-IO lines.
+# a flood of harmless MissingAddressRange port-IO lines. grep -a, because a
+# single NUL byte from the VM would otherwise make grep call the rest binary
+# and print none of it.
 stop=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
 echo "::group::VM console"
 echo "::stop-commands::${stop}"
 rc=0
 (sudo -u factory-vmm env -C "$vmdir" timeout "${VM_TIMEOUT_MINUTES}m" "$microvm_run" < /dev/null 2>&1) \
-  | grep --line-buffered -v MissingAddressRange || rc=$?
+  | grep -a --line-buffered -v MissingAddressRange || rc=$?
 echo "::${stop}::"
 echo "::endgroup::"
 echo "VM exited (pipeline status ${rc})"
 
 bash "$FACTORY/.github/factory/take-out.sh" "$vmdir/out.tar" "$OUT"
+
+# The guard reads every answer to its end, so it can still be reading, and
+# charging, for callers that went with the VM. Nothing new can reach it now:
+# only the VM's tap and loopback get to its port. So once its state shows no
+# request being handled, its numbers are final. A long answer can take
+# minutes; after five we take the numbers as they are and say so.
+drained=false
+for _ in $(seq 60); do
+  if [ "$(jq -r .active /var/lib/factory-guard/state.json 2> /dev/null)" = 0 ]; then
+    drained=true
+    break
+  fi
+  sleep 5
+done
 cp /var/lib/factory-guard/state.json "$RUNNER_TEMP/model-guard-state.json"
 
 echo "::group::model guard log"
@@ -76,16 +103,27 @@ cat "$RUNNER_TEMP/model-guard.log" || true
 echo "::${stop}::"
 echo "::endgroup::"
 
+# What the guard forwarded, what the answers cost at list prices and what it
+# refused, from its state file, which only the guard writes, next to the
+# CLI's own counters. A VM that left no cost.json (killed at its time limit,
+# or crashed) may still have spent, so the guard's numbers go to the ledger
+# either way.
+finished=true
 if [ ! -f "$OUT/cost.json" ]; then
+  finished=false
+  echo '{"conclusion": "failure", "check": "the VM left no cost.json"}' > "$OUT/cost.json"
+fi
+jq --slurpfile g "$RUNNER_TEMP/model-guard-state.json" --argjson drained "$drained" \
+  '.model_requests = $g[0].forwarded | .model_count_tokens = $g[0].count_tokens | .model_spent_usd = $g[0].spent_usd
+   | .model_refused = $g[0].refused | .model_drained = $drained' \
+  "$OUT/cost.json" > "$OUT/cost.tmp"
+mv "$OUT/cost.tmp" "$OUT/cost.json"
+# Its strings were written in the VM, so it prints with workflow commands
+# stopped too.
+echo "::stop-commands::${stop}"
+jq . "$OUT/cost.json"
+echo "::${stop}::"
+if [ "$finished" != true ]; then
   echo "::error::The VM didn't finish its job: no cost.json in its output."
   exit 1
 fi
-# What the guard forwarded, what the answers cost at list prices and what it
-# refused, from its state file, which only the guard writes, next to the
-# CLI's own counters.
-jq --slurpfile g "$RUNNER_TEMP/model-guard-state.json" \
-  '.model_requests = $g[0].forwarded | .model_count_tokens = $g[0].count_tokens | .model_spent_usd = $g[0].spent_usd
-   | .model_refused = $g[0].refused' \
-  "$OUT/cost.json" > "$OUT/cost.tmp"
-mv "$OUT/cost.tmp" "$OUT/cost.json"
-jq . "$OUT/cost.json"

@@ -6,7 +6,7 @@ PR's code, so they're untrusted: this checks their shape and size, never
 approves or requests changes, and escapes HTML comment openers. GitHub rejects a
 whole review if one comment targets a line outside the diff, so comments on such
 lines move into the summary instead. It posts nothing for a review
-copilot-report.sh doesn't count, and nothing when the newest factory review of
+review-gate.sh doesn't count, and nothing when the newest factory review of
 the same head commit came from the same reviewer commit with the same number
 of blocking findings. It writes what it did to --outcome, and copilot-report.sh
 counts only a review that is on the PR. Adapted from Modelplane's
@@ -64,38 +64,18 @@ def unmark(text):
 
 
 def unfinished(d):
-    """Why copilot-report.sh calls this review unfinished, or None when the
-    review counts. The two must agree, or the PR would show a review for a run
-    its status says didn't count."""
+    """Why review-gate.sh says this review doesn't count, or None when it
+    does. copilot-report.sh asks the same script, so the PR never shows a
+    review for a run its status says didn't count."""
+    gate = pathlib.Path(__file__).resolve().parent / "review-gate.sh"
+    proc = subprocess.run(["bash", str(gate), str(d)], capture_output=True, text=True, check=False)
     try:
-        answer = json.loads((d / "findings.json").read_text())
-    except FileNotFoundError:
-        return "no findings.json"
-    except (OSError, ValueError):
-        return "findings.json isn't JSON"
-    if not isinstance(answer, dict) or not isinstance(answer.get("findings"), list):
-        return "findings.json has no findings list"
-    if not all(isinstance(f, dict) for f in answer["findings"]):
-        return "findings.json has a finding that isn't an object"
-    try:
-        cost = json.loads((d / "cost.json").read_text())
-    except (OSError, ValueError):
-        cost = {}
-    if not isinstance(cost, dict):
-        cost = {}
-    # A request the model guard refused is work a reviewer didn't get.
-    refused = cost.get("model_refused")
-    if isinstance(refused, dict) and any(isinstance(v, (int, float)) and v > 0 for v in refused.values()):
-        return "the model guard refused a request"
-    # Reviewers whose Bash commands all failed, or who ran none, answered
-    # from reading alone.
-    commands = cost.get("commands")
-    if not isinstance(commands, dict):
-        return "couldn't count the reviewer's commands"
-    ran, failed = commands.get("bash") or 0, commands.get("bash_failed") or 0
-    if not (isinstance(ran, int) and isinstance(failed, int) and ran > failed):
-        return "no Bash command worked in the VM"
-    return None
+        verdict = json.loads(proc.stdout)
+    except ValueError:
+        return f"review-gate.sh failed: {proc.stderr.strip()[:200]}"
+    if verdict.get("finished") is True:
+        return None
+    return verdict.get("why") or "the reviewer gave no answer"
 
 
 def marker(reviewer, blocking):

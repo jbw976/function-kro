@@ -34,43 +34,15 @@ verdict='{"pass": false, "reasons": ["verify didn'"'"'t finish"], "checks": {}}'
 review='null'
 findings='[]'
 if [ -f "${REVIEW:-}/meta.json" ]; then
-  # The answer comes from a run that read PR code, so a findings.json that
-  # isn't the shape we asked for counts as a review that didn't finish. So
-  # does one whose reviewers ran no Bash command that worked (counted in the
-  # VM from the CLI's stream): they answered from reading alone, which is
-  # what a VM whose commands all fail looks like. Without counts (the VM's
-  # counter failed, or no cost.json) we can't tell, so the review doesn't
-  # count either, under its own reason. Nor does one where the model guard
-  # refused a request: that's work a reviewer didn't get. post-review.py
-  # applies the same rules.
-  finished=false
-  why=null
+  # Whether the review counts, and why not, is review-gate.sh's call, which
+  # post-review.py asks too.
   cost='{}'
-  [ -f "$REVIEW/cost.json" ] && cost=$(jq -c . "$REVIEW/cost.json" 2> /dev/null || echo '{}')
-  refusals=$(jq -c '[(.model_refused // {}) | objects | to_entries[] | select((.value | numbers) > 0)]
-    | if length > 0 then "the model guard refused \(map(.value) | add) request(s): \(map(.key) | join(", "))" else null end' <<< "$cost")
-  # take-out.sh lists in dropped.json what it refused from the VM, so an
-  # answer of the wrong shape reads as malformed, not as however the CLI ended.
-  if { [ -f "$REVIEW/findings.json" ] && ! jq -e '.findings | arrays | all(type == "object")' "$REVIEW/findings.json" > /dev/null 2>&1; } \
-    || { [ ! -f "$REVIEW/findings.json" ] && jq -e 'index("findings.json") != null' "$REVIEW/dropped.json" > /dev/null 2>&1; }; then
-    why='"the review'"'"'s output was malformed"'
-  elif [ -f "$REVIEW/findings.json" ]; then
-    f=$(jq -c '.findings' "$REVIEW/findings.json")
-    if [ "$refusals" != null ]; then
-      why=$refusals
-    elif jq -e '((.commands.bash // 0) | numbers) as $b | ((.commands.bash_failed // 0) | numbers) as $f | $b > $f' <<< "$cost" > /dev/null; then
-      finished=true
-      findings=$f
-    elif jq -e '(.commands | type) != "object"' <<< "$cost" > /dev/null; then
-      why='"couldn'"'"'t count the reviewer'"'"'s commands"'
-    else
-      why='"no Bash command worked in the VM"'
-    fi
-  elif [ "$(jq -r '.check // "pass"' <<< "$cost")" != pass ]; then
-    why=$(jq -c .check <<< "$cost")
-  elif [ "$cost" != '{}' ]; then
-    why=$(jq -c '"the CLI ended with \(.subtype // "no result"), exit \(.cli_exit // "unknown")"' <<< "$cost")
-  fi
+  if [ -f "$REVIEW/cost.json" ]; then cost=$(jq -c 'objects' "$REVIEW/cost.json" 2> /dev/null || true); fi
+  [ -n "$cost" ] || cost='{}'
+  gate=$(bash "$lib/review-gate.sh" "$REVIEW")
+  finished=$(jq -r .finished <<< "$gate")
+  why=$(jq -c .why <<< "$gate")
+  [ "$finished" != true ] || findings=$(jq -c '.findings' "$REVIEW/findings.json")
   # on_pr: the review is on the PR, posted now or already there for this
   # head from an identical run.
   on_pr=false

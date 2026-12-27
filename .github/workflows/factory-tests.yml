@@ -1,0 +1,39 @@
+name: factory tests
+
+# Runs the fixture tests for the factory's own scripts
+# (.github/factory/tests/cases.sh): what the statuses say, when a review
+# counts (review-gate.sh), what gets posted, the hand-off comment, the settle
+# job, and what prepare-review.sh and fetch-target.sh write. gh is a stub, so
+# nothing reaches GitHub, and no PR code, model or secret is involved.
+#
+# It runs on any change to those scripts or to the workflow whose shape the
+# tests check. Like the VM self-test it runs after the push.
+on:
+  push:
+    branches: [factory]
+    paths:
+      - .github/factory/**
+      - .github/workflows/copilot-checks.yml
+      - .github/workflows/factory-tests.yml
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  cases:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      # The cases that read the workflow's jobs parse its YAML.
+      - name: Make sure Python can read YAML
+        run: python3 -c 'import yaml' || sudo apt-get install -y -qq python3-yaml
+
+      - name: Run the cases
+        run: bash .github/factory/tests/cases.sh

@@ -39,11 +39,14 @@ hung-up caller's.
 
 Env: MODEL_CONFIG (reviewer/model.json), STATE (a JSON file the guard alone
 writes: requests that passed its checks, messages forwarded, count_tokens
-forwarded, dollars spent, and refusals by kind; the runner's ledger reads it,
-and a refusal fails the review's status, since a refused request is work the
-reviewer didn't get). Logs one line per
-request to stderr, never the body. The job log is public, so the runner
-prints this log with workflow commands stopped.
+forwarded, dollars spent, refusals by kind, and active, the requests it is
+still handling; the runner's ledger reads it once active is 0, since an
+answer can still be arriving after its caller, or the whole VM, is gone, and
+a refusal fails the review's status, since a refused request is work the
+reviewer didn't get). Logs a line for each refusal, and for each forwarded
+request a line when it goes out and one with its cost, to stderr, never the
+body. The job log is public, so the runner prints this log with workflow
+commands stopped.
 """
 
 import http.client
@@ -131,6 +134,7 @@ forwarded = 0
 counted_tokens = 0
 spent = 0.0
 refused = {}
+active = 0
 
 
 def fetches(o):
@@ -222,7 +226,7 @@ def save_state():
     tmp = STATE + ".tmp"
     with open(tmp, "w") as f:
         json.dump({"requests": count, "forwarded": forwarded, "count_tokens": counted_tokens,
-                   "spent_usd": round(spent, 6), "refused": refused}, f)
+                   "spent_usd": round(spent, 6), "refused": refused, "active": active}, f)
     os.replace(tmp, STATE)
 
 
@@ -237,10 +241,11 @@ def unique_keys(pairs):
 
 def log(msg):
     """Logs one line for the job log. msg can hold values from the VM, so
-    control characters are escaped and each entry stays on one line that
-    starts with "guard: ". The runner prints this log with workflow commands
-    stopped, since such a value could otherwise read as one."""
-    safe = msg.encode("unicode_escape").decode("ascii")
+    control characters are escaped, the line is cut at 400 characters (a
+    refused model name can be megabytes), and each entry stays on one line
+    that starts with "guard: ". The runner prints this log with workflow
+    commands stopped, since such a value could otherwise read as one."""
+    safe = msg.encode("unicode_escape").decode("ascii")[:400]
     stamp = time.strftime("%H:%M:%S", time.gmtime())
     print("guard: %s %s" % (stamp, safe), file=sys.stderr, flush=True)
 
@@ -276,6 +281,18 @@ class Handler(BaseHTTPRequestHandler):
     do_HEAD = do_PUT = do_DELETE = do_PATCH = do_GET
 
     def do_POST(self):
+        global active
+        with lock:
+            active += 1
+            save_state()
+        try:
+            self.check()
+        finally:
+            with lock:
+                active -= 1
+                save_state()
+
+    def check(self):
         if self.path not in TARGETS:
             return self.refuse(403, "path", "only POST /v1/messages and /v1/messages/count_tokens, bare or with ?beta=true")
         path = self.path.partition("?")[0]

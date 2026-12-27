@@ -7,10 +7,15 @@
 # on its PATH. Outputs base and head for the later steps.
 #
 # Runs from the workspace, with factory/ checked out at depth 2. Env:
-# RUNNER_TEMP, GITHUB_OUTPUT.
+# RUNNER_TEMP, GITHUB_OUTPUT, READ_ONLY (true for the read-only self-test).
 set -euo pipefail
 
 cp -a factory target
+# The read-only self-test's PR brings agent config along, which
+# prepare-review.sh must remove (selftest/prepare.sh checks that it did).
+if [ "${READ_ONLY:-false}" = true ]; then
+  bash factory/.github/factory/selftest/plant.sh target "$(jq -r .model factory/.github/factory/reviewer/model.json)"
+fi
 dir=$RUNNER_TEMP/stand-in
 mkdir -p "$dir/bin"
 # The hidden comment checks that prepare-review.sh cuts what GitHub doesn't

@@ -223,9 +223,10 @@ jobs:
   # merges; the Flood phase revisits this.
   review:
     needs: [find, verify]
-    # The VM (KVM, Firecracker, the tap and its firewall) has been run only on
-    # ubuntu-24.04: the sandbox bake-off and every self-test and live review.
-    # Untested on ubuntu-26.04, where the other jobs run.
+    # The VM's tap, its firewall and this flake have run only on ubuntu-24.04,
+    # in every self-test and live review. The sandbox bake-off showed KVM and
+    # Firecracker working on ubuntu-26.04, where the other jobs run; the rest
+    # is untested there.
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -238,20 +239,14 @@ jobs:
           path: factory
           persist-credentials: false
 
-      # Plain git rather than actions/checkout, so the token goes in the
-      # environment for this one fetch and never into target/.git/config,
-      # which goes to the VM.
+      # Plain git rather than actions/checkout, so the token never lands in
+      # target/.git/config, which goes to the VM (fetch-target.sh).
       - name: Fetch the PR
         env:
           TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
+          URL: https://github.com/${{ github.repository }}
           HEAD_SHA: ${{ needs.find.outputs.head-sha }}
-        run: |
-          git init -q target
-          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
-            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)" \
-            git -C target fetch -q --no-tags "https://github.com/${REPO}" "$HEAD_SHA"
-          git -C target checkout -q --detach "$HEAD_SHA"
+        run: bash factory/.github/factory/fetch-target.sh
 
       - name: Download the task
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -412,8 +407,14 @@ jobs:
         if: cancelled()
         run: echo "RUN_CANCELLED=true" >> "$GITHUB_ENV"
 
+      # Its own limit, well under the job's: Report posts both rows in its
+      # first seconds and then reads Copilot's logs for the ledger, the part
+      # that can hang. A step that times out has failed, not been cancelled,
+      # so the hand-off below still runs on the rows Report did post. Report
+      # takes about 5 seconds in a normal run.
       - name: Report
         if: always()
+        timeout-minutes: 5
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}

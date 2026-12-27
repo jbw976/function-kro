@@ -19,6 +19,10 @@
 # Caddy. The runner user, which can read the key, runs only our own steps.
 set -euo pipefail
 
+# Tools come only from directories the guard's and the VM's users can't write,
+# as in vm-run.sh, which says why.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
 # Caddy pinned by digest, the image the sandbox bakeoff ran.
 caddy_image=caddy@sha256:36c24ad91a7ff7bc4c87fe22bfa8df3c4b18da0773d73fc12ee2c52b98c0bb7e
 
@@ -102,7 +106,6 @@ nohup sudo -u factory-guard env MODEL_CONFIG=/opt/factory-guard/model.json STATE
 
 # Only a TCP connect, no request: the guard counts every refusal, and a
 # refusal fails the review (copilot-report.sh).
-# shellcheck disable=SC2016 # the inner bash expands its own redirect
 listening() { timeout 2 bash -c 'exec 3<> /dev/tcp/127.0.0.1/8787' 2> /dev/null; }
 for _ in $(seq 30); do listening && break; sleep 1; done
 listening || fail "The model guard didn't come up."

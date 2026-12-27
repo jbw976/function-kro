@@ -6350,6 +6350,75 @@ func TestRunFunction(t *testing.T) {
 	}
 }
 
+func TestRunFunctionNilLogger(t *testing.T) {
+	reason := "A Function built with a nil logger should default to a no-op logger and run without panicking"
+
+	f := NewFunction(nil, graph.Config{
+		MaxCollectionSize:          1000,
+		MaxCollectionDimensionSize: 10,
+	})
+
+	rsp, err := f.RunFunction(context.Background(), &fnv1.RunFunctionRequest{
+		Meta: &fnv1.RequestMeta{Tag: "test"},
+		Input: resource.MustStructJSON(`{
+			"apiVersion": "kro.fn.crossplane.io/v1alpha1",
+			"kind": "ResourceGraph",
+			"resources": [{
+				"id": "bucket",
+				"template": {
+					"apiVersion": "s3.aws.upbound.io/v1beta1",
+					"kind": "Bucket",
+					"metadata": {},
+					"spec": {
+						"forProvider": {
+							"region": "us-west-2"
+						}
+					}
+				}
+			}],
+			"status": {
+				"bucketName": "${bucket.status.atProvider.id}"
+			}
+		}`),
+		Observed: &fnv1.State{
+			Composite: &fnv1.Resource{
+				Resource: resource.MustStructJSON(`{
+					"apiVersion": "example.crossplane.io/v1",
+					"kind": "XBucket",
+					"metadata": {"name": "test-bucket"},
+					"spec": {}
+				}`),
+			},
+		},
+	})
+
+	want := &fnv1.RunFunctionResponse{
+		Meta: &fnv1.ResponseMeta{Tag: "test", Ttl: durationpb.New(response.DefaultTTL)},
+		Requirements: &fnv1.Requirements{
+			Resources: map[string]*fnv1.ResourceSelector{
+				"example.crossplane.io/v1, Kind=XBucket": {
+					ApiVersion: "apiextensions.k8s.io/v1",
+					Kind:       "CustomResourceDefinition",
+					Match:      &fnv1.ResourceSelector_MatchName{MatchName: "xbuckets.example.crossplane.io"},
+				},
+				"s3.aws.upbound.io/v1beta1, Kind=Bucket": {
+					ApiVersion: "apiextensions.k8s.io/v1",
+					Kind:       "CustomResourceDefinition",
+					Match:      &fnv1.ResourceSelector_MatchName{MatchName: "buckets.s3.aws.upbound.io"},
+				},
+			},
+		},
+	}
+
+	if diff := cmp.Diff(want, rsp, protocmp.Transform()); diff != "" {
+		t.Errorf("%s\nf.RunFunction(...): -want rsp, +got rsp:\n%s", reason, diff)
+	}
+
+	if diff := cmp.Diff(nil, err, cmpopts.EquateErrors()); diff != "" {
+		t.Errorf("%s\nf.RunFunction(...): -want err, +got err:\n%s", reason, diff)
+	}
+}
+
 func TestRunFunctionCollectionSizeLimitExceeded(t *testing.T) {
 	f := NewFunction(logging.NewNopLogger(), graph.Config{
 		MaxCollectionSize:          2,

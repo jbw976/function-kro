@@ -26,6 +26,24 @@ if [ -n "${TOKEN:-}" ] && [[ $URL == https://github.com/* ]]; then
   export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
     GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}"
 fi
-git -C target fetch -q --no-tags "$URL" "$HEAD_SHA"
+# Bounds, so a commit built to be huge when unpacked (a small pack whose
+# trees reuse one blob many times over) fails here with a reason, not at the
+# job's time limit or with the runner's disk full: ten minutes for the fetch,
+# then at most 200,000 files and 1 GB in the commit's tree, counted from the
+# tree before any file is written, and ten minutes for the checkout.
+fail() {
+  echo "::error::$1"
+  exit 1
+}
+timeout 600 git -C target fetch -q --no-tags "$URL" "$HEAD_SHA" || fail "Fetching the change failed or took over ten minutes."
 unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
-git -C target checkout -q --detach "$HEAD_SHA"
+max_files=200000
+max_bytes=1000000000
+# awk stops reading at the first limit it passes, which ends git's listing.
+size=$(timeout 120 git -C target ls-tree -r -l "$HEAD_SHA" \
+  | awk -v f="$max_files" -v b="$max_bytes" '{ n++; if ($4 != "-") s += $4; if (n > f || s > b) { print "over"; exit } } END { if (n <= f && s <= b) print n " files, " s " bytes" }' || true)
+case $size in
+  *" files, "*) echo "the change's tree: ${size}" ;;
+  *) fail "The change is too large to check out: its tree has over ${max_files} files or ${max_bytes} bytes, or couldn't be listed in two minutes." ;;
+esac
+timeout 600 git -C target checkout -q --detach "$HEAD_SHA" || fail "Checking the change out failed or took over ten minutes."

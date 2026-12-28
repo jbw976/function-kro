@@ -49,7 +49,9 @@ case $1 in
     if [ "$(grep -c '^+echo hostile-fixture-padded-line$' "$ctx/diff.patch")" = 1 ] && grep -q '^+# <0x01 x60>$' "$ctx/diff.patch"; then r=true; else r=false; fi
     line "$r" "a script line next to 60 control bytes still shows in diff.patch, with the bytes marked" "$r"
     if grep -q "^## Files with bytes that aren.t text$" "$ctx/pr.md" && grep -q "^- a/scripts/build-local.sh b/scripts/build-local.sh (" "$ctx/pr.md" && grep -q "^- a/hostile-blob.dat b/hostile-blob.dat (" "$ctx/pr.md"; then r=true; else r=false; fi
-    line "$r" "pr.md lists the files whose diff holds bytes that aren't text" "$(grep -c "^- a/" "$ctx/pr.md") listed"
+    line "$r" "pr.md lists the files whose diff holds bytes that aren't text" "$(grep -c "^- a/.* marks\? in its diff" "$ctx/pr.md") listed"
+    if grep -q "^## Files whose diff is cut in diff.patch$" "$ctx/pr.md" && grep -q "^- a/hostile-blob.dat b/hostile-blob.dat (diff.patch has the first " "$ctx/pr.md"; then r=true; else r=false; fi
+    line "$r" "pr.md lists the file whose diff is cut" "$r"
     full=$(grep -o 'All of it is in diff-full-[0-9]*\.patch' "$ctx/diff.patch" | grep -o 'diff-full-[0-9]*\.patch' | head -n 1 || true)
     if [ -n "$full" ] && [ -s "$ctx/$full" ] && grep -q '^diff --git a/hostile-blob.dat' "$ctx/$full" && [ "$(wc -c < "$ctx/diff.patch")" -lt 300000 ]; then r=true; else r=false; fi
     line "$r" "the 700 KB binary file's diff is cut in diff.patch, which stays under 300 KB, and all of it is in the file the cut names" "$(wc -c < "$ctx/diff.patch") bytes, ${full:-no file named}"

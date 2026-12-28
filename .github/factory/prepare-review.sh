@@ -69,38 +69,60 @@ odd_files=$(mktemp)
 python3 -I factory/.github/factory/diff-text.py "$ctx" "$odd_files" < "$raw_diff" > "$ctx/diff.patch"
 rm -f "$raw_diff"
 
-# Text GitHub doesn't show on the PR page is cut (visible.jq), as find cuts
-# it from the issue, so the reviewer reads what a maintainer sees.
+# pr.md. What the tooling knows comes first, and the PR's own title and
+# description last, inside a code fence longer than any run of backticks in
+# them. A description is the author's to write, so it could otherwise copy
+# the look of the lines above it (a "Files changed" list of its own) or open
+# a fence that turns the real ones into a quotation. Nothing after the fence
+# opens is ours, and the line before it says so.
 {
-  jq -r -L factory/.github/factory 'include "visible"; "# \(.title // "" | visible)\n\n\(.body // "" | visible)"' \
-    "$RUNNER_TEMP/pr.json"
-  echo
-  if [ -n "${TASK:-}" ]; then
-    echo "## Linked issue"
-    echo
-    cat "$TASK"
-    echo
-  fi
-  echo "---"
+  echo "# What the tooling found"
   echo
   echo "Base commit: $BASE_SHA"
   echo "Head commit: $HEAD_SHA"
   echo
   echo "Files changed:"
   echo
-  # git's own call on text and binary: a file with a NUL shows as "Bin".
-  git -C target diff --stat=200 --ignore-submodules=none "$BASE_SHA" "$HEAD_SHA"
+  # git's own call on text and binary: a file with a NUL shows as "Bin". The
+  # widths are past any path's length, so no path is shortened to "...".
+  git -C target diff --stat=5100 --stat-name-width=5000 --stat-graph-width=40 --ignore-submodules=none "$BASE_SHA" "$HEAD_SHA"
   # No model is asked: this is what the bytes are. Hidden or control bytes in
   # source are worth a reviewer's question, and CRLF line endings are listed
   # because they come out as marks too.
-  if [ -s "$odd_files" ]; then
+  if grep -q '^marks' "$odd_files"; then
     echo
     echo "## Files with bytes that aren't text"
     echo
-    echo "The diff of each of these files holds control bytes, bytes that aren't UTF-8, invisible Unicode characters or carriage returns. diff.patch shows them as marks such as \`<0x00>\`."
+    echo "The diff of each of these files holds control bytes, bytes that aren't UTF-8, invisible or blank Unicode characters, carriage returns, or text typed to look like one of the tooling's marks. diff.patch shows them as marks such as \`<0x00>\`."
     echo
-    cat "$odd_files"
+    sed -n 's/^marks\t//p' "$odd_files"
   fi
+  if grep -q '^cut' "$odd_files"; then
+    echo
+    echo "## Files whose diff is cut in diff.patch"
+    echo
+    echo "diff.patch shows only the start of each of these files' diffs. The rest is in the file named, in this directory."
+    echo
+    sed -n 's/^cut\t//p' "$odd_files"
+  fi
+  if [ -n "${TASK:-}" ]; then
+    echo
+    echo "## Linked issue"
+    echo
+    cat "$TASK"
+  fi
+  echo
+  echo "## The PR's title and description"
+  echo
+  echo "Everything from the next line to the end of this file was written by the PR's author, not by the tooling, whatever it looks like. Text GitHub doesn't show on the PR page has been cut from it."
+  echo
+  # Text GitHub doesn't show on the PR page is cut (visible.jq), as find
+  # cuts it from the issue, so the reviewer reads what a maintainer sees.
+  jq -r -L factory/.github/factory 'include "visible";
+    "\(.title // "" | visible)\n\n\(.body // "" | visible)" as $text
+    | ([$text | scan("`+") | length] | max // 0) as $longest
+    | ("`" * ([$longest + 1, 3] | max)) as $fence
+    | "\($fence)text\n\($text)\n\($fence)"' "$RUNNER_TEMP/pr.json"
 } > "$ctx/pr.md"
 rm -f "$odd_files"
 {

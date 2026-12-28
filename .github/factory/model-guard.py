@@ -105,6 +105,10 @@ TIMEOUT = 60
 # speed and inference_geo bill at a premium the budget doesn't count, and
 # others (fallbacks, service_tier, mcp_servers, container) route or bill
 # work elsewhere.
+# context_management can't start a compaction pass, whose cost would be in
+# usage.iterations, which isn't added up here: under the betas above the API
+# refuses a compact_20260112 edit with a 400 (one real request through this
+# guard, 2026-12-28), and the beta that would allow it isn't on the list.
 FIELDS = {
     "cache_control",
     "context_management",

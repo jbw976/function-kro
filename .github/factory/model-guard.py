@@ -39,8 +39,9 @@ hung-up caller's.
 
 Env: MODEL_CONFIG (reviewer/model.json), STATE (a JSON file the guard alone
 writes: requests that passed its checks, messages forwarded, count_tokens
-forwarded, dollars spent, refusals by kind, and active, the requests it is
-still handling; the runner's ledger reads it once active is 0, since an
+forwarded, dollars spent, refusals by kind, upstream_errors (forwarded
+requests the upstream refused or didn't answer), and active, the requests it
+is still handling; the runner's ledger reads it once active is 0, since an
 answer can still be arriving after its caller, or the whole VM, is gone, and
 a refusal fails the review's status, since a refused request is work the
 reviewer didn't get). Logs a line for each refusal, and for each forwarded
@@ -135,6 +136,7 @@ counted_tokens = 0
 spent = 0.0
 refused = {}
 active = 0
+upstream_errors = 0
 
 
 def fetches(o):
@@ -226,7 +228,8 @@ def save_state():
     tmp = STATE + ".tmp"
     with open(tmp, "w") as f:
         json.dump({"requests": count, "forwarded": forwarded, "count_tokens": counted_tokens,
-                   "spent_usd": round(spent, 6), "refused": refused, "active": active}, f)
+                   "spent_usd": round(spent, 6), "refused": refused, "active": active,
+                   "upstream_errors": upstream_errors}, f)
     os.replace(tmp, STATE)
 
 
@@ -286,13 +289,24 @@ class Handler(BaseHTTPRequestHandler):
             active += 1
             save_state()
         try:
-            self.check()
+            try:
+                checked = self.check()
+            except Exception as e:  # noqa: BLE001
+                # Whatever a request's shape does to the checks, it gets an
+                # answer and is counted: a request that only closed the
+                # connection would be in no ledger.
+                checked = self.refuse(400, "body", "the request couldn't be checked (%s)" % type(e).__name__)
+            if checked:
+                with IN_FLIGHT:
+                    self.forward(*checked)
         finally:
             with lock:
                 active -= 1
                 save_state()
 
     def check(self):
+        """Checks the request. Returns what forward() needs, or None when it
+        refused."""
         if self.path not in TARGETS:
             return self.refuse(403, "path", "only POST /v1/messages and /v1/messages/count_tokens, bare or with ?beta=true")
         path = self.path.partition("?")[0]
@@ -339,11 +353,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.refuse(400, "body", "body is nested too deeply to check")
         if fetched:
             return self.refuse(403, "source", "a content block has a URL or file source, which the API would fetch")
-        with IN_FLIGHT:
-            self.forward(path, raw, body)
+        return path, raw, body
 
     def forward(self, path, raw, body):
-        global count, forwarded, counted_tokens, spent
+        global count, forwarded, counted_tokens, spent, upstream_errors
         # Requests that pass the checks above count, refused for the budget
         # or not, so the count cap still holds once the budget is spent.
         with lock:
@@ -446,6 +459,12 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 spent += cost
                 total = spent
+                # A forwarded request the upstream refused or never answered
+                # costs nothing, so spend can't show it. The CLI's own
+                # requests are well formed, so a count here is a sign that
+                # something else is calling.
+                if status is None or status >= 400:
+                    upstream_errors += 1
                 save_state()
             log("request %d: cost $%.4f, job total $%.4f" % (n, cost, total))
 

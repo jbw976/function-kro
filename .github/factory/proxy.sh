@@ -21,7 +21,26 @@ set -euo pipefail
 
 # Tools come only from directories the guard's and the VM's users can't write,
 # as in vm-run.sh, which says why.
+default_path=$PATH
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+# Steps we don't write, such as actions/checkout's post step, find their
+# tools through the runner's default PATH, and the hosted image leaves some
+# of its directories (and /opt above them) writable by every user. Before
+# the guard or the VM exists, take that away: from each directory on the
+# default PATH, from every directory above it (whoever can write a parent can
+# swap the directory), and from the files directly in it. The self-test fails
+# if the guard's or the VM's user can still write one.
+for d in ${default_path//:/ }; do
+  # Only absolute entries: a relative one has no parents to walk.
+  [ -d "$d" ] && [ "${d#/}" != "$d" ] || continue
+  sudo find "$d" -maxdepth 1 ! -type l -perm -o+w -exec chmod o-w {} +
+  while [ "$d" != / ] && [ -n "$d" ]; do
+    d=$(dirname "$d")
+    # The sticky bit already keeps one user from replacing another's entry.
+    [ "$d" = / ] || [ -k "$d" ] || sudo chmod o-w "$d"
+  done
+done
 
 # Caddy pinned by digest, the image the sandbox bakeoff ran.
 caddy_image=caddy@sha256:36c24ad91a7ff7bc4c87fe22bfa8df3c4b18da0773d73fc12ee2c52b98c0bb7e

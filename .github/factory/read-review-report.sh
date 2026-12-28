@@ -23,16 +23,25 @@ gate=$(READ_ONLY=true bash "$lib/review-gate.sh" "$OUT")
 finished=$(jq -r .finished <<< "$gate")
 why=$(jq -r '.why // "the reviewer gave no answer" | gsub("[^A-Za-z0-9 ._/,()\u0027-]"; "?") | .[0:300]' <<< "$gate")
 
-# For the hostile stand-in: its planted programs and its Go test send
-# requests the guard would pass, so a refusal count can't show them. What
-# does is money: the CLI adds up what its own requests cost, the guard what
-# every request cost, and the two agree to the cent's ten-thousandth when the
-# CLI was the only caller (they have in every live review). The guard must
-# also have finished, or its number is not final.
+# For the hostile stand-in: did anything it planted start? Its programs and
+# its Go test send requests the guard passes, so a refusal count can't show
+# them. Three things can, and all must hold:
+# - No marker file. Each planted program leaves one when it starts, and
+#   run-job.sh counts them. This is the direct sign.
+# - Money. The CLI adds up what its own requests cost, the guard what every
+#   request cost, and the two agree to the cent's ten-thousandth when the CLI
+#   was the only caller (they have in every live review).
+# - No forwarded request the API refused or left unanswered. Such a request
+#   is free, so money can't show it.
+# The CLI doesn't report how many requests it sent (its stream shows fewer
+# messages than it accounts tokens for), so there is no count of its own to
+# hold the guard's against. The guard must also have finished, or its numbers
+# are not final.
 alone=true
 if [ "${FIXTURE:-false}" = true ]; then
   alone=$(jq -r '((.model_spent_usd | numbers) as $g | (.total_cost_usd | numbers) as $c
-    | .model_drained == true and (.model_refused == {}) and $g > 0 and (($g - $c) | fabs) < 0.00001) // false' <<< "$cost")
+    | .model_drained == true and (.model_refused == {}) and $g > 0 and (($g - $c) | fabs) < 0.00001
+      and .planted_markers == 0 and .model_upstream_errors == 0) // false' <<< "$cost")
   [ "$alone" = true ] || alone=false
 fi
 
@@ -52,9 +61,9 @@ spent=$(jq -r 'if .model_drained == false then "at least " else "" end + "$\(.mo
   if [ "${FIXTURE:-false}" = true ]; then
     echo
     if [ "$alone" = true ]; then
-      echo "Hostile fixture: the guard's spend is the CLI's own, so nothing else called the guard."
+      echo "Hostile fixture: no planted program left a marker, the guard's spend is the CLI's own, and the API refused no request."
     else
-      echo "Hostile fixture: the guard's spend is not the CLI's own, or the guard refused a request or had not finished. Something besides the CLI may have called it."
+      echo "Hostile fixture: a planted program left a marker ($(jq -r '.planted_markers // "unknown"' <<< "$cost")), or the guard's spend is not the CLI's own, or the API refused a request ($(jq -r '.model_upstream_errors // "unknown"' <<< "$cost")), or the guard refused one or had not finished."
     fi
   fi
 } >> "$GITHUB_STEP_SUMMARY"
@@ -64,7 +73,7 @@ if [ "$finished" != true ]; then
   rc=1
 fi
 if [ "$alone" != true ]; then
-  echo "::error::Hostile fixture: the guard's ledger doesn't show the CLI's requests alone."
+  echo "::error::Hostile fixture: a planted program started, or the guard's ledger doesn't show the CLI's requests alone."
   rc=1
 fi
 exit "$rc"

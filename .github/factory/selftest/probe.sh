@@ -268,6 +268,20 @@ case $mode in
       printf "POST /v1/messages HTTP/1.1\r\nHost: guard\r\nContent-Type: application/json\r\nContent-Length: \xb2\r\n\r\n" >&3
       head -n 1 <&3' | cut -d' ' -f2)
     status "guard refuses a content-length that is a digit but not a number (superscript two)" 413 "$odd"
+    # Two more that raised, which the guard now catches whatever the shape: a
+    # content-length too long for int(), and a source type that isn't a string.
+    want_code=400 guard_refuses body "guard refuses a source whose type is a list" "$guard/v1/messages" \
+      --data-binary "$(msg "$model" 1 | jq -c '.messages[0].content = [{type: "image", source: {type: []}}]')"
+    expect "body"
+    # shellcheck disable=SC2016 # the inner bash writes the request itself
+    long=$(timeout 10 bash -c 'exec 3<> /dev/tcp/192.168.100.1/8787
+      printf "POST /v1/messages HTTP/1.1\r\nHost: guard\r\nContent-Type: application/json\r\nContent-Length: %05000d\r\n\r\n" 2 >&3
+      head -n 1 <&3' | cut -d' ' -f2)
+    status "guard refuses a content-length of 5000 digits" 400 "$long"
+    # A request the upstream refuses costs nothing, and the guard counts it
+    # apart (upstream_errors), which is what shows a planted program whose
+    # requests the API would refuse.
+    status "control: an upstream error reaches the caller as it is" 400 "$(post "$(msg "$model" 1)" -H 'x-stub-status: 400')"
     control_canary
     no_canary "canary in the agent's own processes" /proc/self/environ /proc/self/cmdline
     ;;

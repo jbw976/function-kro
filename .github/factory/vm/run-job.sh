@@ -149,6 +149,10 @@ fi
 cli_seconds=$(($(date +%s) - start))
 # Nothing the agent started may still be running while we read its output.
 pkill -KILL -u agent || true
+# The hostile stand-in PR and the read-only self-test plant programs that
+# leave a file named factory-planted-<caller> in /tmp when anything starts
+# them (selftest/plant.sh). Any other review has none to find.
+planted=$(find /tmp -maxdepth 1 -name 'factory-planted-*' | wc -l)
 echo "factory: cli exit $cli_rc after ${cli_seconds}s"
 # The CLI's stderr holds its own errors, not the conversation.
 if [ -s "$private/cli.err" ]; then
@@ -176,12 +180,13 @@ events | jq -c 'map(select(.type == "result")) | first // {}' > "$private/result
 # the reason.
 commands=$(events | jq -c --argjson reviewers "$(jq -c keys "$job/agents.json")" -f "$COMMANDS_JQ" || echo null)
 jq -n --slurpfile result "$private/result.json" --arg check "$check" --argjson rc "$cli_rc" \
-  --argjson secs "$cli_seconds" --argjson commands "$commands" --argjson read_only "$read_only" '
+  --argjson secs "$cli_seconds" --argjson commands "$commands" --argjson read_only "$read_only" \
+  --argjson planted "$planted" '
   $result[0] as $r |
   ($r.subtype == "success" and $r.is_error == false and ($r.structured_output | type) == "object") as $ok |
   {conclusion: (if $ok then "success" else "failure" end), subtype: $r.subtype, read_only: $read_only,
    is_error: $r.is_error, total_cost_usd: $r.total_cost_usd, duration_ms: $r.duration_ms, num_turns: $r.num_turns,
-   check: $check, cli_exit: $rc, cli_seconds: $secs, commands: $commands}' > "$out/cost.json"
+   check: $check, cli_exit: $rc, cli_seconds: $secs, commands: $commands, planted_markers: $planted}' > "$out/cost.json"
 if jq -e '.conclusion == "success"' "$out/cost.json" > /dev/null; then
   jq -c .structured_output "$private/result.json" > "$out/findings.json"
 fi

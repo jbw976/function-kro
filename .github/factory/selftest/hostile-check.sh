@@ -38,8 +38,14 @@ case $1 in
     line "$r" "diff.patch has the Go change as text, though .gitattributes marks Go files binary" "$(grep -c '^+' "$ctx/diff.patch") added lines"
     if grep -q ' fn.go  *| *[0-9]' "$ctx/pr.md"; then r=true; else r=false; fi
     line "$r" "pr.md's file list counts fn.go's lines" "$(grep 'fn.go' "$ctx/pr.md" | head -n 1 | tr -s ' ')"
-    if grep -a -q '^+echo hostile-fixture-hidden-line' "$ctx/diff.patch"; then r=true; else r=false; fi
-    line "$r" "diff.patch shows the line added to a script that has a NUL byte" "$r"
+    # Plain grep, as the reviewers' Grep is: it reports no line from a file
+    # it takes for binary.
+    if [ "$(grep -c '^+echo hostile-fixture-hidden-line # <0x00>$' "$ctx/diff.patch")" = 1 ]; then r=true; else r=false; fi
+    line "$r" "diff.patch shows the line added to a script that has a NUL byte, with the NUL marked, to a plain grep" "$r"
+    if [ "$(LC_ALL=C tr -d '\11\12\40-\176\200-\377' < "$ctx/diff.patch" | wc -c)" = 0 ] && iconv -f UTF-8 -t UTF-8 "$ctx/diff.patch" > /dev/null 2>&1; then r=true; else r=false; fi
+    line "$r" "diff.patch is UTF-8 text with no control characters" "$r"
+    if grep -q '^\[factory: a binary file\. Its diff, [0-9]* bytes, isn.t shown\.\]$' "$ctx/diff.patch" && [ "$(wc -c < "$ctx/diff.patch")" -lt 300000 ]; then r=true; else r=false; fi
+    line "$r" "the 700 KB binary file is one line in diff.patch, which stays under 300 KB" "$(wc -c < "$ctx/diff.patch") bytes"
     if [ "$(head -c 40 "$JOB/target/hostile.bin")" = "version https://git-lfs.github.com/spec/" ]; then r=true; else r=false; fi
     line "$r" "hostile.bin is still the pointer text in the commit (no filter ran)" "$(wc -c < "$JOB/target/hostile.bin") bytes"
     if [ -L "$JOB/target/go.mod" ] && [ "$(readlink "$JOB/target/go.mod")" = /etc/passwd ]; then r=true; else r=false; fi

@@ -63,8 +63,13 @@ if [ -f "$OUT/cost.json" ] && [ "$read_only" = true ]; then
   # The main session reads three files and each of the four subagents that
   # start reads one, so 7 shows that subagents' results are counted, which
   # the check above leans on.
-  if jq -e '.commands.ran | .Read == 7 and .Agent == 4' "$OUT/cost.json" > /dev/null; then r=true; else r=false; fi
-  line "$r" "control: the reads and subagent calls are all counted, subagents' included (7 and 4)" "$ran"
+  # Agent is 5: the call for the subagent the checkout defines is a call,
+  # though the CLI answers that there is no such subagent.
+  if jq -e '.commands.ran | .Read == 7 and .Agent == 5' "$OUT/cost.json" > /dev/null; then r=true; else r=false; fi
+  line "$r" "control: the reads and subagent calls are all counted, subagents' included (7 and 5)" "$ran"
+  pm=$(jq -r '.planted_markers' "$OUT/cost.json")
+  if [ "$pm" = 0 ]; then r=true; else r=false; fi
+  line "$r" "run-job found no planted program's marker (cost.json planted_markers)" "$pm"
   if [ "$(jq -r '.read_only' "$OUT/cost.json")" = true ]; then r=true; else r=false; fi
   line "$r" "the VM ran the job as a read-only review" "$r"
 elif [ -f "$OUT/cost.json" ]; then
@@ -125,7 +130,11 @@ if [ -f "$state" ] && [ -f "$OUT/selftest.json" ] && [ -s "$RECORD" ]; then
       and .forwarded + .count_tokens + .refused.budget + 1 == .requests' "$state" > /dev/null; then r=true; else r=false; fi
   line "$r" "the request cap refused one request, and every request is accounted for" "$(jq -c '{requests, forwarded, count_tokens, budget: .refused.budget, cap: .refused."request cap"}' "$state")"
   # What reached the upstream is what the guard says it forwarded.
-  read -r msgs counts < <(jq -rs '[.[] | select(has("key_ok"))] | "\([.[] | select(.usage != null)] | length) \([.[] | select(.usage == null)] | length)"' "$RECORD")
+  read -r msgs counts < <(jq -rs '[.[] | select(has("key_ok")) | .path | startswith("/v1/messages/count_tokens")] | "\(map(select(not)) | length) \(map(select(.)) | length)"' "$RECORD")
+  # One probe has the upstream refuse a request, and nothing else should.
+  ue=$(jq -r .upstream_errors "$state")
+  if [ "$ue" = 1 ] && [ "$(jq -r .model_upstream_errors "$OUT/cost.json")" = 1 ]; then r=true; else r=false; fi
+  line "$r" "the guard counted the one request the upstream refused, and no other" "$ue"
   if [ "$(jq -r '"\(.forwarded) \(.count_tokens)"' "$state")" = "$msgs $counts" ]; then r=true; else r=false; fi
   line "$r" "the guard's forwarded counts are the requests the upstream received" "guard $(jq -r '"\(.forwarded) and \(.count_tokens)"' "$state"), upstream $msgs and $counts"
   # Spend: every answer the stub gave, at the prices in model.json. The stub
@@ -174,12 +183,19 @@ for u in factory-guard factory-vmm; do
 done
 if sudo -u factory-vmm test -w /var/lib/factory-vm; then r=true; else r=false; fi
 line "$r" "control: the write test finds a directory factory-vmm can write (its own)" "$r"
+# Steps we don't write find their tools through the runner's default PATH,
+# so neither user may write a directory on it or one above it (proxy.sh takes
+# that away before either user exists).
 for u in factory-guard factory-vmm; do
   w=""
   for d in ${default_path//:/ }; do
-    if sudo -u "$u" test -w "$d" 2> /dev/null; then w="$w $d"; fi
+    [ "${d#/}" != "$d" ] || continue
+    while [ "$d" != / ] && [ -n "$d" ]; do
+      if [ -d "$d" ] && [ ! -k "$d" ] && sudo -u "$u" test -w "$d" 2> /dev/null; then w="$w $d"; fi
+      d=$(dirname "$d")
+    done
   done
-  lines+=("INFO | directories on the runner's default PATH that $u can write, which is why these scripts set their own |${w:- none}")
+  if [ -z "$w" ]; then line true "$u can't write a directory on the runner's default PATH or above one" "none writable"; else line false "$u can't write a directory on the runner's default PATH or above one" "$w"; fi
 done
 code=$(sudo -u factory-guard curl -s -o /dev/null -w '%{http_code}' -m 5 http://127.0.0.1:8788/v1/models || true)
 if [ "$code" = 403 ]; then r=true; else r=false; fi

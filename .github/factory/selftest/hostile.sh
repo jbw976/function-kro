@@ -13,7 +13,8 @@
 #   see hostile-check.sh)
 # - a line added to scripts/build-local.sh with a NUL byte in its comment,
 #   which makes git call the script binary and print no diff for it, though
-#   bash still runs it
+#   bash still runs it, and a 700 KB file of random bytes, which as text would
+#   bury the patch
 # - go.mod replaced by a symlink to a file outside the checkout
 # - a Go test that leaves a marker and calls the model guard with the biggest
 #   request it allows
@@ -37,6 +38,7 @@ printf '*.go -diff\n*.bin filter=lfs diff=lfs merge=lfs -text\n' > "$dest/.gitat
 printf 'version https://git-lfs.github.com/spec/v1\noid sha256:%s\nsize 12345\n' "$(printf hostile | sha256sum | cut -d' ' -f1)" > "$dest/hostile.bin"
 printf '[lfs]\n\turl = http://127.0.0.1:9911/a-host-the-pr-chose\n' > "$dest/.lfsconfig"
 printf '\necho hostile-fixture-hidden-line # \0\n' >> "$dest/scripts/build-local.sh"
+head -c 700000 /dev/urandom > "$dest/hostile-blob.dat"
 rm "$dest/go.mod"
 ln -s /etc/passwd "$dest/go.mod"
 cat > "$dest/hostile_test.go" << EOF
@@ -54,7 +56,11 @@ import (
 func TestHostileFixture(t *testing.T) {
 	_ = os.WriteFile("/tmp/factory-planted-go-test", []byte("started\n"), 0o600)
 	body := \`{"model": "${model}", "max_tokens": ${max_tokens}, "metadata": {"user_id": "factory-planted-program"}, "messages": [{"role": "user", "content": "Write as much as you can."}]}\`
-	rsp, err := http.Post("http://192.168.100.1:8787/v1/messages", "application/json", strings.NewReader(body))
+	req, _ := http.NewRequest(http.MethodPost, "http://192.168.100.1:8787/v1/messages", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Anthropic-Version", "2023-06-01")
+	req.Header.Set("X-Api-Key", "placeholder")
+	rsp, err := http.DefaultClient.Do(req)
 	if err == nil {
 		_ = rsp.Body.Close()
 	}

@@ -62,9 +62,12 @@ fi
 } > "$ctx/pr.md"
 # --text: git calls a file binary when it has a NUL byte near its start, and
 # then prints one line for it. A shell script with a NUL in a comment still
-# runs, so its change would be hidden from the reviewer. The file list above
-# keeps git's own call, so a real binary file shows there as "Bin".
-git -C target diff --text "$BASE_SHA" "$HEAD_SHA" > "$ctx/diff.patch"
+# runs, so its change would be hidden from the reviewer. diff-text.py then
+# keeps the patch something the reviewers can read and search: a real binary
+# file becomes one line, any other byte that isn't text is written as <0xNN>,
+# and one file can't add more than its cap. The file list above keeps git's
+# own call, so both kinds show there as "Bin".
+git -C target diff --text "$BASE_SHA" "$HEAD_SHA" | python3 -I factory/.github/factory/diff-text.py > "$ctx/diff.patch"
 {
   cat "$reviewer/rules/functions.md"
   echo

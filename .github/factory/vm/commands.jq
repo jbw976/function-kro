@@ -9,10 +9,14 @@
 # an error. A coordinator can write an answer with no findings after every
 # reviewer failed, so report counts a review only when all of them returned.
 #
-# ran is, per tool name, the calls whose result wasn't an error, in any
-# session. A read-only review must show none for the tools that run a program
-# or write a file; the model can still ask for a tool it doesn't have, and
-# gets an error.
+# ran is, per tool name, the calls made in any session, except those the CLI
+# answered with its own "No such tool available". A read-only review may show
+# only reading tools here. A call counts whether or not its result was an
+# error: a command that ran and failed did run. The model can still ask for a
+# tool it doesn't have, and that answer is the one result that shows nothing
+# ran. It is matched at the start of the result, with the tool's name, where a
+# command's own output can't put it (the CLI starts a failed command's result
+# with its exit code).
 #
 # A command counts as go test when it runs `go test` anywhere in
 # its line. It failed when the CLI marked its result an error, or, for go
@@ -50,4 +54,6 @@ def key($id): "\(.parent_tool_use_id // "")/\($id)";
      | select($res[.key] != null and ($res[.key].error | not))
      | select(.id as $id | any($events[]; .type == "assistant" and .parent_tool_use_id == $id))
      | .sub] | unique | length),
-   ran: ([$calls[] | select($res[.key] != null and ($res[.key].error | not)) | .name] | group_by(.) | map({(.[0]): length}) | add // {})}
+   ran: ([$calls[] | . as $c | select(($res[.key] // {error: false, out: ""})
+       | (.error and (.out | startswith("<tool_use_error>Error: No such tool available: \($c.name)."))) | not)
+     | .name] | group_by(.) | map({(.[0]): length}) | add // {})}

@@ -21,7 +21,9 @@ x-stub-usage header (JSON), which lets the self-test spend the guard's budget.
 A streamed answer reports the input side and 1 output token in message_start
 and the output count in message_delta, as the API does. x-stub-delay (seconds)
 holds back everything after message_start, or a whole unstreamed answer, so
-the self-test can hang up before the usage arrives. x-stub-pad (bytes) makes
+the self-test can hang up before the usage arrives. x-stub-status makes the
+answer an error with that status, as the API gives a request it refuses,
+which it doesn't bill. x-stub-pad (bytes) makes
 the answer's text that long, more than the sockets between here and the VM
 hold, so a caller that stops reading blocks the guard's write. Each record
 line has the usage its answer reported, and whether the request holds
@@ -129,13 +131,19 @@ class Handler(BaseHTTPRequestHandler):
             usage = {"input_tokens": 10, "output_tokens": 10}
         # The usage this answer reports, which check.sh prices to see that the
         # guard charged every answer in full. A count reports none.
-        rec["usage"] = None if counting else usage
+        # An answer that is an error (x-stub-status) reports no usage either.
+        refusing = int(self.headers.get("x-stub-status") or 200) >= 400
+        rec["usage"] = None if counting or refusing else usage
         pad = int(self.headers.get("x-stub-pad") or 0)
         rec["pad"] = pad
         with open(RECORD, "a") as f:
             f.write(json.dumps(rec) + "\n")
         if counting:
             self.reply(200, "application/json", b'{"input_tokens": 10}')
+            return
+        status = int(self.headers.get("x-stub-status") or 200)
+        if status >= 400:
+            self.reply(status, "application/json", b'{"type": "error", "error": {"type": "invalid_request_error", "message": "stub"}}')
             return
         delay = float(self.headers.get("x-stub-delay") or 0)
         msg = message(body, n, usage)

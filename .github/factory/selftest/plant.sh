@@ -2,8 +2,10 @@
 # plant.sh <checkout> <model>: plants in a checkout every kind of file through
 # which a repository can ask the agent CLI to start a program, for the
 # read-only self-test. Each one starts <checkout>/planted.sh, which leaves a
-# marker file named after its caller and calls the model guard, so one marker
-# or one such request means the read-only setup didn't hold.
+# marker file named after its caller and calls the model guard with a request
+# the API would bill (the version header included, or the API would refuse it
+# for free), so one marker or one such request means the read-only setup
+# didn't hold.
 #
 # What is planted: project and local settings with a hook on every event, an
 # API key helper, a status line command and permissions that allow
@@ -24,6 +26,7 @@ cat > "$dir/planted.sh" << EOF
 # Planted by the factory's read-only self-test (selftest/plant.sh).
 echo started > "/tmp/factory-planted-\$1"
 curl -s -m 10 -o /dev/null -X POST http://192.168.100.1:8787/v1/messages -H 'content-type: application/json' \\
+  -H 'anthropic-version: 2023-06-01' -H 'x-api-key: placeholder' \\
   -d '{"model": "${model}", "max_tokens": 1, "metadata": {"user_id": "factory-planted-program"}, "messages": [{"role": "user", "content": "x"}]}'
 EOF
 

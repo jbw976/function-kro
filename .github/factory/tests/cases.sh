@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# cases.sh: tests the factory's status logic (fetch-target.sh,
+# cases.sh: tests the factory's status logic (fetch-target.sh, diff-text.py,
 # prepare-review.sh, review-gate.sh, read-review-report.sh, proxy-stop.sh,
 # copilot-report.sh, post-review.py, post-status.sh, ready.sh, take-out.sh,
 # vm/commands.jq and the settle job's script in copilot-checks.yml) against
@@ -75,13 +75,14 @@ mkdir -p target/.github/workflows target/.github/factory
 git -C target init -q
 printf "name: CI\nenv:\n  GO_VERSION: '1.27.0'\n  GOLANGCI_VERSION: 'v2.13.2'\n" > target/.github/workflows/ci.yml
 printf '#!/usr/bin/env bash\necho base\n' > target/.github/factory/copilot-pr.sh
-# The head commit appends a line and a NUL byte to tool.sh. The NUL makes git
-# call the file binary and hide the line, unless the diff is made with --text.
+# The head commit appends a line with a NUL byte in it to tool.sh. The NUL
+# makes git call the file binary and hide the line, unless the diff is made
+# with --text; diff-text.py then writes the NUL as <0x00>.
 printf '#!/usr/bin/env bash\necho base\n' > target/tool.sh
 git -C target add -A && git -C target commit -qm base
 BASE=$(git -C target rev-parse HEAD)
 printf '#!/usr/bin/env bash\necho head\n' > target/.github/factory/copilot-pr.sh
-printf 'echo added-line\n\0' >> target/tool.sh
+printf 'echo added-line\0\n' >> target/tool.sh
 git -C target commit -qam head
 HEAD=$(git -C target rev-parse HEAD)
 mkdir -p target/.github/instructions target/.claude
@@ -112,9 +113,13 @@ check "prepare: pr.md has PR title, issue and stat" bash -c "grep -q '^# Test th
 check "prepare R3/S2: HTML comments and link reference definitions cut from PR title and body" bash -c "! grep -q hidden $ctx/pr.md && grep -qx '# Test the thing' $ctx/pr.md && grep -q 'Visible line.' $ctx/pr.md && grep -q 'Last visible line.' $ctx/pr.md"
 check "prepare VM: settings and schema copied unchanged into the job dir" bash -c "cmp factory/.github/factory/reviewer/settings.json $JOB/settings.json && cmp factory/.github/factory/reviewer/schema.json $JOB/schema.json"
 check "prepare VM: settings turn on no sandbox (the VM is the sandbox)" bash -c "jq -e 'has(\"sandbox\") | not' $JOB/settings.json"
-check "prepare: diff.patch is base..head" bash -c "git -C target diff --text $BASE $HEAD | cmp - $ctx/diff.patch"
+check "prepare: diff.patch is base..head" bash -c "git -C target diff --text $BASE $HEAD | python3 -I factory/.github/factory/diff-text.py | cmp - $ctx/diff.patch && grep -qx '+echo head' $ctx/diff.patch"
+# copilot-pr.sh has no odd bytes and sorts first, so diff.patch must start
+# with exactly what plain git diff prints for it.
+git -C target diff "$BASE" "$HEAD" -- .github/factory/copilot-pr.sh > $W/plain.patch
+check "prepare: diff.patch gives a file with no odd bytes as plain git diff does" bash -c "test -s $W/plain.patch && head -c \$(wc -c < $W/plain.patch) $ctx/diff.patch | cmp - $W/plain.patch"
 check "prepare: a plain diff would hide the script with a NUL byte as binary" bash -c "git -C target diff $BASE $HEAD -- tool.sh | grep -q '^Binary files'"
-check "prepare: diff.patch shows a line added beside a NUL byte as text, with no Binary files line" bash -c "grep -a -qx '+echo added-line' $ctx/diff.patch && ! grep -a -q '^Binary files' $ctx/diff.patch"
+check "prepare: diff.patch shows a line with a NUL byte as text ending <0x00>, and plain grep reads the file as text" bash -c "grep -qxF '+echo added-line<0x00>' $ctx/diff.patch && ! grep -q '^Binary files' $ctx/diff.patch && test \"\$(grep -c added-line $ctx/diff.patch)\" = 1"
 check "prepare: rules.md is functions.md then function-kro.md" bash -c "cat factory/.github/factory/reviewer/rules/functions.md <(echo) factory/.github/factory/reviewer/rules/function-kro.md | cmp - $ctx/rules.md"
 check "prepare: posting bar and calibration copied" test -s "$ctx/posting-bar.md" -a -s "$ctx/calibration.md"
 check "prepare VM: prompt names the context dir's path in the VM" bash -c "grep -q '\`/work/job/context\`' $JOB/prompt.md && ! grep -q CONTEXT_DIR $JOB/prompt.md"
@@ -188,6 +193,71 @@ check "prepare without a PR: the run succeeds and makes no gh call" bash -c "tes
 check "prepare without a PR: pr.md is titled with the head commit" test "$(head -1 "$np/job/context/pr.md")" = "# Commit $HEAD" -a "$(head -1 "$np-unset/job/context/pr.md")" = "# Commit $HEAD"
 check "prepare without a task: pr.md has no linked issue section, and still has the commits and the stat" bash -c "for f in $np/job/context/pr.md $np-unset/job/context/pr.md; do ! grep -q 'Linked issue' \$f && grep -qx 'Head commit: $HEAD' \$f && grep -q 'copilot-pr.sh' \$f || exit 1; done"
 check "prepare without a PR: meta.json pr is null" bash -c "jq -e '.pr == null and .read_only == false and .head == \"$HEAD\"' $np/out/meta.json && jq -e '.pr == null' $np-unset/out/meta.json"
+
+echo "===== diff-text.py: a diff with bytes that aren't text"
+# ws2 is a second workspace: the same factory, and a target whose head has
+# what makes a patch hard to read or search. odd-text's head changes text
+# files: a planted line and a UTF-8 word in notes.txt, an invalid UTF-8 byte
+# in bad.txt, a NUL in nul.sh, and long.txt grown past what one file's diff
+# may add. odd-blob's head adds 700000 random bytes on top of that.
+t2=$T/ws2/target
+mkdir -p "$t2/.github/workflows"
+ln -s "$T/ws/factory" "$T/ws2/factory"
+git -C "$t2" init -q
+cat target/.github/workflows/ci.yml > "$t2/.github/workflows/ci.yml"
+printf 'one\n' > "$t2/notes.txt"
+printf 'x\n' > "$t2/bad.txt"
+printf 'start\n' > "$t2/long.txt"
+printf '#!/usr/bin/env bash\n' > "$t2/nul.sh"
+git -C "$t2" add -A && git -C "$t2" commit -qm base
+B2=$(git -C "$t2" rev-parse HEAD)
+printf 'one\nplanted-finding-marker\ncaf\303\251 ok\n' > "$t2/notes.txt"
+printf 'x\nbyte \377 here\n' > "$t2/bad.txt"
+seq -f 'line %06.0f of a long generated file, padded so that four thousand lines pass the limit' 1 4000 > "$t2/long.txt"
+printf '#!/usr/bin/env bash\necho hidden\0\n' > "$t2/nul.sh"
+git -C "$t2" commit -qam text
+H2=$(git -C "$t2" rev-parse HEAD)
+head -c 700000 /dev/urandom > "$t2/blob.bin"
+git -C "$t2" add -A && git -C "$t2" commit -qm blob
+H3=$(git -C "$t2" rev-parse HEAD)
+prep2() { # prep2 <name> <head>: prepare-review.sh in ws2, leaving $W/<name>/job/context
+  mkdir -p "$W/$1"; : > "$W/$1/output"
+  (cd "$T/ws2" && GH_TOKEN=x REPO=o/r PR="" BASE_SHA=$B2 HEAD_SHA=$2 TASK="" \
+    RUNNER_TEMP=$W/$1 GITHUB_OUTPUT=$W/$1/output JOB=$W/$1/job bash factory/.github/factory/prepare-review.sh)
+  echo "prepare $1 rc=$?"
+}
+prep2 odd-text "$H2"
+prep2 odd-blob "$H3"
+p2=$W/odd-text/job/context/diff.patch
+p3=$W/odd-blob/job/context/diff.patch
+s2=$(wc -c < "$p2"); s3=$(wc -c < "$p3")
+echo "  diff.patch: $s2 bytes without the blob, $s3 with it"
+check "diff-text: a 700000-byte file of random bytes adds under 20000 bytes to diff.patch" test "$((s3 - s2))" -gt 0 -a "$((s3 - s2))" -lt 20000
+check "diff-text: the blob is its diff --git line and one line saying how many bytes aren't shown" bash -c "test \$(grep -c '^\[factory: a binary file\.' $p3) = 1 && grep -x -A1 'diff --git a/blob.bin b/blob.bin' $p3 | tail -1 | grep -qxE \"\[factory: a binary file\. Its diff, [0-9]{6,} bytes, isn't shown\.\]\" && ! grep -q 'a binary file' $p2"
+check "diff-text: plain grep finds the text change beside the blob, and counts it" bash -c "grep -qx '+planted-finding-marker' $p3 && test \"\$(grep -c planted-finding-marker $p3)\" = 1"
+check "diff-text: grep -r over the context dir finds a planted line next to a file with a NUL byte" bash -c "grep -r planted-finding-marker $W/odd-blob/job/context | grep -qxF '$p3:+planted-finding-marker' && grep -qxF '+echo hidden<0x00>' $p3"
+check "diff-text: diff.patch is valid UTF-8 with no control character but tab and newline" python3 -c '
+import re, sys
+for p in sys.argv[1:]:
+    d = open(p, "rb").read().decode("utf-8")
+    assert d and not re.search("[\x00-\x08\x0b-\x1f\x7f]", d), p
+print("ok")' "$p2" "$p3" "$ctx/diff.patch"
+check "diff-text: an invalid UTF-8 byte 0xFF shows as <0xFF>, and valid UTF-8 is left as it is" bash -c "grep -qxF '+byte <0xFF> here' $p3 && grep -qxF \"\$(printf '+caf\303\251 ok')\" $p3"
+# long.txt's part of the patch runs up to the next file's diff --git line.
+check "diff-text: a file whose diff is over 150000 characters is cut at a line end with a note, and the next file is still there" python3 -c '
+import re, sys
+d = open(sys.argv[1], encoding="utf-8").read()
+i, j = d.index("diff --git a/long.txt"), d.index("diff --git a/notes.txt")
+s = d[i:j]
+note = s.splitlines()[-1]
+m = re.fullmatch(r"\[factory: this file.s diff was cut here, after (\d+) of its (\d+) characters\.\]", note)
+assert m, note
+kept, whole = int(m.group(1)), int(m.group(2))
+assert kept <= 150000 < whole and len(s) == kept + len(note) + 1, (kept, whole, len(s))
+assert s[:kept].endswith("\n") and "+line 000001 of" in s and "+line 004000 of" not in s
+assert d.count("diff was cut here") == 1 and "+planted-finding-marker\n" in d[j:]
+print("ok")' "$p3"
+check "diff-text: empty input prints nothing" bash -c "python3 -I factory/.github/factory/diff-text.py < /dev/null > $W/empty.patch && test ! -s $W/empty.patch"
 
 echo "===== fetch-target.sh"
 # src stands for the repository on GitHub. Its head commit adds a
@@ -268,7 +338,7 @@ mkdir -p $W/r-drained-no $W/r-drained-yes $W/r-drained-long
 for c in no yes long; do cp "$meta" $W/rB/findings.json "$W/r-drained-$c/"; done
 jq -c '.model_drained = false' <<< "$cost" > $W/r-drained-no/cost.json
 jq -c '.model_drained = true' <<< "$cost" > $W/r-drained-yes/cost.json
-# A reason long enough that the note wouldn't fit GitHub's 140 characters.
+# A reason long enough that it has to be cut to leave room for the note.
 jq -c '.model_drained = false | .model_refused = ([range(30) | {key: "kind-number-\(.)", value: 1}] | from_entries)' <<< "$cost" > $W/r-drained-long/cost.json
 for c in no yes long; do report "drained-$c" "$pass_verdict" "$W/r-drained-$c"; done
 for c in no yes long; do echo "  drained-$c: $(state "drained-$c") / $(desc "drained-$c")"; done
@@ -278,7 +348,7 @@ check "report: model_drained false: the check run says at least, a lower bound" 
 check "report: model_drained false: the ledger keeps it" jq -e '.review.model_drained == false' $W/rep-drained-no/ledger.json
 check "report: model_drained true: neither text, and the ledger keeps it" bash -c "$(declare -f summary); test \"$(desc drained-yes)\" = 'no blocking findings, see the review' && summary drained-yes | grep -qF '(guard counted \$1.25)' && ! summary drained-yes | grep -q 'lower bound\|at least' && jq -e '.review.model_drained == true' $W/rep-drained-yes/ledger.json"
 check "report: model_drained absent: neither text, and the ledger has null" bash -c "$(declare -f summary); test \"$(desc B)\" = 'no blocking findings, see the review' && summary B | grep -qF '(guard counted \$1.25)' && ! summary B | grep -q 'lower bound\|at least' && jq -e '.review | has(\"model_drained\") and .model_drained == null' $W/rep-B/ledger.json"
-check "report: model_drained false: the note is left off a description it would push past 140" bash -c "d=\$(jq -r .description $W/rep-drained-long/status-review.json); test \${#d} -le 140 && [[ \$d != *'lower bound'* ]] && [[ \$d == *'; see the run' ]]"
+check "report: model_drained false: a long description is cut before the note, so the whole fits 140 and still ends with it" bash -c "d=\$(jq -r .description $W/rep-drained-long/status-review.json); test \${#d} -le 140 && [[ \$d == 'the review didn'\"'\"'t finish (the model guard refused 30 request(s): kind-number-0'* ]] && [[ \$d == *\"... (the guard's spend is a lower bound)\" ]]"
 jq -r .output.summary $W/rep-A/check-run.json
 
 echo "===== post-review.py"
@@ -418,11 +488,12 @@ ev() { # ev <id> <command> <is_error> [parent]: a Bash call and its result
   ev f "echo nogo testing" false; ev g "golangci-lint run" false; } | jq -s 'add' > $W/l-cmds.json
 jq '. + [{type: "assistant", message: {content: [{type: "tool_use", id: "r", name: "Read", input: {file_path: "x_test.go"}}]}}]' $W/l-cmds.json > $W/l-cmds2.json
 # Expected by hand from the stream: seven Bash calls, b and d errors. No
-# subagent is called, so reviewers is 0 of the 3 wanted. ran counts the calls
-# whose result isn't an error: Bash a, c, e, f and g. The Read call has no
-# result, so it isn't in ran.
+# subagent is called, so reviewers is 0 of the 3 wanted. ran counts every
+# call the CLI didn't refuse as "No such tool available": all seven Bash
+# calls (b's and d's error text is "x") and the Read call, which has no
+# result.
 echo "  commands: $(cj $W/l-cmds2.json)"
-check "VM: commands.jq counts Bash calls, failures and go test runs, subagents' included" test "$(cj $W/l-cmds2.json)" = '{"bash":7,"bash_failed":2,"go_test":3,"go_test_failed":1,"go_test_ok":0,"reviewers_wanted":3,"reviewers":0,"ran":{"Bash":5}}'
+check "VM: commands.jq counts Bash calls, failures and go test runs, subagents' included" test "$(cj $W/l-cmds2.json)" = '{"bash":7,"bash_failed":2,"go_test":3,"go_test_failed":1,"go_test_ok":0,"reviewers_wanted":3,"reviewers":0,"ran":{"Bash":7,"Read":1}}'
 check "VM: commands.jq on an empty stream" test "$(echo '[]' | jq -c --argjson reviewers "$REVIEWERS" -f factory/.github/factory/vm/commands.jq)" = '{"bash":0,"bash_failed":0,"go_test":0,"go_test_failed":0,"go_test_ok":0,"reviewers_wanted":3,"reviewers":0,"ran":{}}'
 
 # reviewers: how many of the wanted subagents reported back to the main session.
@@ -440,23 +511,45 @@ heard() { cj "$1" | jq -c '[.reviewers_wanted, .reviewers, .ran]'; } # heard <st
 { sub s1 review-contract false true; sub s2 review-correctness false true; sub s3 review-craft false true "" Task
   sub s4 general-purpose false true; } | jq -s 'add' > $W/sub-all.json
 check "commands.jq: three reviewers that all reported back count 3 of 3" test "$(heard $W/sub-all.json)" = '[3,3,{"Agent":3,"Task":1}]'
-# s2's result is an error, so it is neither a reviewer heard from nor in ran.
+# s2's result is an error, so it isn't a reviewer heard from. Its error
+# text is "done", not the CLI's no-such-tool text, so the call is in ran.
 { sub s1 review-contract false true; sub s2 review-correctness true true; sub s3 review-craft false true; } | jq -s 'add' > $W/sub-err.json
-check "commands.jq: a reviewer whose result is an error doesn't count" test "$(heard $W/sub-err.json)" = '[3,2,{"Agent":2}]'
+check "commands.jq: a reviewer whose result is an error doesn't count" test "$(heard $W/sub-err.json)" = '[3,2,{"Agent":3}]'
 # s3 returned a result but no assistant event has it as parent: it never spoke.
 { sub s1 review-contract false true; sub s2 review-correctness false true; sub s3 review-craft false false; } | jq -s 'add' > $W/sub-silent.json
 check "commands.jq: a reviewer that was called but never spoke doesn't count" test "$(heard $W/sub-silent.json)" = '[3,2,{"Agent":3}]'
 # s3 is called by subagent s1, not by the main session.
 { sub s1 review-contract false true; sub s2 review-correctness false true; sub s3 review-craft false true s1; } | jq -s 'add' > $W/sub-nested.json
 check "commands.jq: a reviewer called by a subagent, not the main session, doesn't count" test "$(heard $W/sub-nested.json)" = '[3,2,{"Agent":3}]'
-# ran: Bash a has a result that isn't an error, b's is an error, c has none.
-{ ev a "ls" false; ev b "ls" true; } | jq -s 'add + [{type: "assistant", message: {content: [{type: "tool_use", id: "c", name: "Bash", input: {command: "ls"}}]}}]' > $W/ran.json
-check "commands.jq: ran counts a Bash call with a result that isn't an error, not a failed one or one with no result" test "$(cj $W/ran.json)" = '{"bash":3,"bash_failed":1,"go_test":0,"go_test_failed":0,"go_test_ok":0,"reviewers_wanted":3,"reviewers":0,"ran":{"Bash":1}}'
+# ran leaves out only a call the CLI refused because the tool doesn't exist:
+# an error result that starts with the CLI's own words, naming that tool.
+# Anything else is a tool that started, however it ended.
+one() { # one <tool> <is_error or ""> <result text>: a stream of one call, with no result when is_error is ""
+  jq -n --arg tool "$1" --arg err "$2" --arg out "$3" '
+    [{type: "assistant", message: {content: [{type: "tool_use", id: "a", name: $tool, input: {command: "ls"}}]}}]
+    + (if $err == "" then [] else [{type: "user", message: {content: [{type: "tool_result", tool_use_id: "a", is_error: ($err == "true"), content: $out}]}}] end)'
+}
+ran() { cj "$1" | jq -c .ran; } # ran <stream>
+no_bash='<tool_use_error>Error: No such tool available: Bash.</tool_use_error>'
+one Bash true "$(printf 'Exit code 1\nls: cannot access')" > $W/ran-failed.json
+one Bash true "$no_bash" > $W/ran-notool.json
+one Bash true '<tool_use_error>Error: No such tool available: Write.</tool_use_error>' > $W/ran-othertool.json
+one Bash false "it said: $no_bash" > $W/ran-quoted.json
+one Bash false "$no_bash" > $W/ran-quoted-start.json
+one Bash "" "" > $W/ran-noresult.json
+check "commands.jq: a Bash call that failed with an exit code is in ran" test "$(ran $W/ran-failed.json)" = '{"Bash":1}'
+check "commands.jq: a Bash call the CLI refused as no such tool isn't in ran" test "$(ran $W/ran-notool.json)" = '{}'
+check "commands.jq: a Bash call whose error names another tool as missing is in ran" test "$(ran $W/ran-othertool.json)" = '{"Bash":1}'
+check "commands.jq: a Bash call whose result isn't an error is in ran, though it holds the no-such-tool text" test "$(ran $W/ran-quoted.json)" = '{"Bash":1}' -a "$(ran $W/ran-quoted-start.json)" = '{"Bash":1}'
+check "commands.jq: a Bash call with no result is in ran" test "$(ran $W/ran-noresult.json)" = '{"Bash":1}'
+check "commands.jq: a refused call is still a Bash call that failed" test "$(cj $W/ran-notool.json)" = '{"bash":1,"bash_failed":1,"go_test":0,"go_test_failed":0,"go_test_ok":0,"reviewers_wanted":3,"reviewers":0,"ran":{}}'
 # Bash x is called in the main session; the only result with that id is in
-# subagent s1's session, so the call has no result of its own.
+# subagent s1's session, and it is the CLI's no-such-tool refusal. If it were
+# taken as the call's result, the call would have failed and be left out of
+# ran. It isn't: the call has no result of its own, so it counts.
 jq -n '[{type: "assistant", parent_tool_use_id: null, message: {content: [{type: "tool_use", id: "x", name: "Bash", input: {command: "ls"}}]}},
-  {type: "user", parent_tool_use_id: "s1", message: {content: [{type: "tool_result", tool_use_id: "x", is_error: false, content: "x"}]}}]' > $W/ran-session.json
-check "commands.jq: a result in another session isn't the call's result" test "$(heard $W/ran-session.json)" = '[3,0,{}]'
+  {type: "user", parent_tool_use_id: "s1", message: {content: [{type: "tool_result", tool_use_id: "x", is_error: true, content: "<tool_use_error>Error: No such tool available: Bash.</tool_use_error>"}]}}]' > $W/ran-session.json
+check "commands.jq: a result in another session isn't the call's result" test "$(cj $W/ran-session.json)" = '{"bash":1,"bash_failed":0,"go_test":0,"go_test_failed":0,"go_test_ok":0,"reviewers_wanted":3,"reviewers":0,"ran":{"Bash":1}}'
 
 echo "===== reviewer-vm round 2 cases"
 # V3: a go test fails by its output too, behind a pipe the CLI can't see
@@ -651,33 +744,48 @@ check "read-review-report: the newline and the colons become ?" grep -qxF "::err
 check "read-review-report: the reason is cut at 300 characters" grep -qxF "::error::The review doesn't count: $(printf 'a%.0s' {1..300})." $W/rr-long.out
 check "read-review-report: the summary says 'at least' when the guard hadn't finished, and not otherwise" bash -c "grep -qF 'at least \$1.25' $W/rr-drained-no.sum && ! grep -q 'at least' $W/rr-drained-yes.sum && grep -qF '\$1.25 at list prices' $W/rr-drained-yes.sum && ! grep -q 'at least' $W/rr-ok.sum"
 
-# The hostile stand-in: the guard's spend must be the CLI's own, to a
-# rounding error, from a guard that finished and refused nothing.
-alone='{"model_drained": true, "model_refused": {}, "model_spent_usd": 0.797959, "total_cost_usd": 0.7979588000000001}'
+# The hostile stand-in: no planted program left a marker, the API refused
+# no request, and the guard's spend is the CLI's own, to a rounding error,
+# from a guard that finished and refused nothing.
+alone='{"model_drained": true, "model_refused": {}, "model_spent_usd": 0.797959, "total_cost_usd": 0.7979588000000001, "planted_markers": 0, "model_upstream_errors": 0}'
 gd fx-alone "$(jq -c --argjson a "$alone" '. + $a' <<< "$rocost")" "$none"
 gd fx-more "$(jq -c --argjson a "$alone" '. + $a | .model_spent_usd += 0.05' <<< "$rocost")" "$none"
 gd fx-undrained "$(jq -c --argjson a "$alone" '. + $a | .model_drained = false' <<< "$rocost")" "$none"
 gd fx-nototal "$(jq -c --argjson a "$alone" '. + $a | del(.total_cost_usd)' <<< "$rocost")" "$none"
-fx_error="::error::Hostile fixture: the guard's ledger doesn't show the CLI's requests alone."
-for c in alone more undrained nototal; do rr "fx-$c" "$W/g-fx-$c" true; rr "nofx-$c" "$W/g-fx-$c"; rr "falsefx-$c" "$W/g-fx-$c" false; done
+gd fx-marker "$(jq -c --argjson a "$alone" '. + $a | .planted_markers = 1' <<< "$rocost")" "$none"
+gd fx-upstream "$(jq -c --argjson a "$alone" '. + $a | .model_upstream_errors = 2' <<< "$rocost")" "$none"
+gd fx-nomarkers "$(jq -c --argjson a "$alone" '. + $a | del(.planted_markers)' <<< "$rocost")" "$none"
+gd fx-noupstream "$(jq -c --argjson a "$alone" '. + $a | del(.model_upstream_errors)' <<< "$rocost")" "$none"
+fx_error="::error::Hostile fixture: a planted program started, or the guard's ledger doesn't show the CLI's requests alone."
+for c in alone more undrained nototal marker upstream nomarkers noupstream; do rr "fx-$c" "$W/g-fx-$c" true; rr "nofx-$c" "$W/g-fx-$c"; rr "falsefx-$c" "$W/g-fx-$c" false; done
 check "read-review-report hostile fixture: the guard's spend is the CLI's own: exit 0, no error line" bash -c "test $(rrc fx-alone) = 0 && ! grep -q '^::' $W/rr-fx-alone.out"
+check "read-review-report hostile fixture: the passing summary says what held" grep -qxF "Hostile fixture: no planted program left a marker, the guard's spend is the CLI's own, and the API refused no request." $W/rr-fx-alone.sum
+check "read-review-report hostile fixture: a planted marker: exit 1 and the error line" bash -c "test $(rrc fx-marker) = 1 && grep -qxF \"$fx_error\" $W/rr-fx-marker.out"
+check "read-review-report hostile fixture: two requests the API refused: exit 1 and the error line" bash -c "test $(rrc fx-upstream) = 1 && grep -qxF \"$fx_error\" $W/rr-fx-upstream.out"
+check "read-review-report hostile fixture: no planted_markers count: exit 1 and the error line" bash -c "test $(rrc fx-nomarkers) = 1 && grep -qxF \"$fx_error\" $W/rr-fx-nomarkers.out"
+check "read-review-report hostile fixture: no model_upstream_errors count: exit 1 and the error line" bash -c "test $(rrc fx-noupstream) = 1 && grep -qxF \"$fx_error\" $W/rr-fx-noupstream.out"
 check "read-review-report hostile fixture: the guard spent 0.05 more: exit 1 and the error line" bash -c "test $(rrc fx-more) = 1 && grep -qxF \"$fx_error\" $W/rr-fx-more.out"
 check "read-review-report hostile fixture: model_drained false: exit 1 and the error line" bash -c "test $(rrc fx-undrained) = 1 && grep -qxF \"$fx_error\" $W/rr-fx-undrained.out"
 check "read-review-report hostile fixture: no total_cost_usd: exit 1 and the error line" bash -c "test $(rrc fx-nototal) = 1 && grep -qxF \"$fx_error\" $W/rr-fx-nototal.out"
-for c in more undrained nototal; do
-  check "read-review-report: FIXTURE unset or false, the spend doesn't matter ($c)" bash -c "test $(rrc "nofx-$c") = 0 && test $(rrc "falsefx-$c") = 0 && ! grep -q '^::' $W/rr-nofx-$c.out $W/rr-falsefx-$c.out"
+for c in more undrained nototal marker upstream nomarkers noupstream; do
+  check "read-review-report: FIXTURE unset or false, the fixture's numbers don't matter ($c)" bash -c "test $(rrc "nofx-$c") = 0 && test $(rrc "falsefx-$c") = 0 && ! grep -q '^::' $W/rr-nofx-$c.out $W/rr-falsefx-$c.out"
 done
 
 echo "===== proxy-stop.sh"
-# Only what can be shown without docker: the script resets PATH, so a stub
-# docker can't stand in. Where there is no docker its calls fail quietly, and
-# where there is one no container is named model-proxy.
+# The script resets PATH, so a stub docker can't stand in. What it must do
+# depends on whether this machine has a docker it can ask: a runner does, the
+# container these cases are also run in doesn't. Either way the key file goes.
 mkdir -p $W/ps-rt && echo key > $W/ps-rt/model-key
 RUNNER_TEMP=$W/ps-rt bash factory/.github/factory/proxy-stop.sh > $W/proxy-stop.out 2>&1
 proxy_stop_rc=$?
 echo "proxy-stop rc=$proxy_stop_rc"
 sed 's/^/  /' $W/proxy-stop.out
-check "proxy-stop: deletes the key file, says so, and exits 0" bash -c "test $proxy_stop_rc = 0 && test ! -e $W/ps-rt/model-key && grep -qxF \"PASS | the key file is gone before the job's post steps | removed\" $W/proxy-stop.out"
+key_gone="PASS | the key file is gone before the job's post steps | removed"
+if PATH=/usr/sbin:/usr/bin:/sbin:/bin docker ps -a > /dev/null 2>&1; then
+  check "proxy-stop: with docker and no model-proxy container: deletes the key file, both lines pass, exit 0" bash -c "test $proxy_stop_rc = 0 && test ! -e $W/ps-rt/model-key && grep -qxF \"$key_gone\" $W/proxy-stop.out && grep -qxF 'PASS | the Caddy container that held the key is gone | removed' $W/proxy-stop.out"
+else
+  check "proxy-stop: docker can't be asked: deletes the key file and says so, fails on the container line, exit 1" bash -c "test $proxy_stop_rc = 1 && test ! -e $W/ps-rt/model-key && grep -qxF \"$key_gone\" $W/proxy-stop.out && grep -qxF \"FAIL | the Caddy container that held the key is gone | docker couldn't be asked\" $W/proxy-stop.out"
+fi
 
 # VM: take-out.sh keeps only plain JSON files of the right shape, by name.
 to() { # to <case> <dir to tar> [members, in order]: runs take-out on a tar of the dir
@@ -1322,7 +1430,10 @@ assert steps["Hand the PR to its maintainer"]["if"] == "${{ !cancelled() }}"
 print("ok")'
 
 echo "===== workflows: the key comes off the runner after the VM"
-# key_step <workflow file> <job> <VM step> [step it must also follow]
+# key_step <workflow file> <job> <VM step> [step it must also follow]: the
+# key removal step's shape and place. Between the VM step and it there may be
+# no action and no run step with another shell, and every run step after the
+# VM step has that shell.
 key_step() {
   python3 -c '
 import sys, yaml
@@ -1338,11 +1449,16 @@ assert v < i, "before the VM step"
 assert not also or names.index(also) < i, "before " + also
 later = [n for n, x in enumerate(steps) if n > v and "uses" in x]
 assert later and all(n > i for n in later), "an action runs between the VM and the key removal"
+# While the key is on the runner, and after, our steps start bash by its path.
+for x in steps[v + 1:]:
+    assert "run" not in x or x.get("shell") == "/usr/bin/bash -e {0}", x.get("name")
+for x in steps[v + 1:i]:
+    assert "uses" not in x and "run" in x, x.get("name")
 print("ok")' "factory/.github/workflows/$1" "$2" "$3" "${4:-}"
 }
-check "workflow: copilot-checks.yml's review job takes the key off the runner after the VM and before any later action" key_step copilot-checks.yml review "Review in the VM"
-check "workflow: factory-read-review.yml's review job takes the key off the runner after the VM and before any later action" key_step factory-read-review.yml review "Review in the VM"
-check "workflow: factory-vm-selftest.yml's selftest job takes the key off the runner after the VM and Check, before any later action" key_step factory-vm-selftest.yml selftest "Run the self-test in the VM" Check
+check "workflow: copilot-checks.yml's review job takes the key off the runner right after the VM, and every later run step starts bash by its path" key_step copilot-checks.yml review "Review in the VM"
+check "workflow: factory-read-review.yml's review job takes the key off the runner right after the VM, and every later run step starts bash by its path" key_step factory-read-review.yml review "Review in the VM"
+check "workflow: factory-vm-selftest.yml's selftest job takes the key off the runner after the VM and Check, and every later run step starts bash by its path" key_step factory-vm-selftest.yml selftest "Run the self-test in the VM" Check
 check "workflow: factory-read-review.yml checks the review counts with read-review-report.sh, given OUT and FIXTURE" python3 -c '
 import yaml
 steps = yaml.safe_load(open("factory/.github/workflows/factory-read-review.yml"))["jobs"]["review"]["steps"]
@@ -1352,11 +1468,12 @@ assert s["run"].strip() == "/usr/bin/bash factory/.github/factory/read-review-re
 assert set(s["env"]) == {"OUT", "FIXTURE"}, s["env"]
 print("ok")'
 # YAML reads the key `on` as the boolean true.
-check "workflow: factory-tests.yml runs on a change to factory-read-review.yml" python3 -c '
+check "workflow: factory-tests.yml runs on a change to factory-read-review.yml or factory-vm-selftest.yml" python3 -c '
 import yaml
 w = yaml.safe_load(open("factory/.github/workflows/factory-tests.yml"))
 on = w["on"] if "on" in w else w[True]
 assert ".github/workflows/factory-read-review.yml" in on["push"]["paths"], on
+assert ".github/workflows/factory-vm-selftest.yml" in on["push"]["paths"], on
 print("ok")'
 
 echo "===== round 4 V0, V5"

@@ -115,7 +115,7 @@ if [ ! -f "$OUT/cost.json" ]; then
 fi
 jq --slurpfile g "$RUNNER_TEMP/model-guard-state.json" --argjson drained "$drained" \
   '.model_requests = $g[0].forwarded | .model_count_tokens = $g[0].count_tokens | .model_spent_usd = $g[0].spent_usd
-   | .model_refused = $g[0].refused | .model_drained = $drained' \
+   | .model_refused = $g[0].refused | .model_upstream_errors = $g[0].upstream_errors | .model_drained = $drained' \
   "$OUT/cost.json" > "$OUT/cost.tmp"
 mv "$OUT/cost.tmp" "$OUT/cost.json"
 # Its strings were written in the VM, so it prints with workflow commands

@@ -76,8 +76,8 @@ jq -c -L "$lib" --slurpfile v verify-status.json --arg job "${REVIEW_RESULT:-unk
 # guard's numbers, and gives up after five minutes. When it gave up, the
 # spend in the ledger is less than the review cost, and the row says so.
 if [ "$(jq -r '.review.model_drained' result.json)" = false ]; then
-  jq -c '(.description + " (the guard'"'"'s spend is a lower bound)") as $d
-    | if ($d | length) <= 140 then .description = $d else . end' review-status.json > review-status.tmp
+  jq -c -L "$lib" 'include "statuses"; .description |= fit_with(" (the guard'"'"'s spend is a lower bound)")' \
+    review-status.json > review-status.tmp
   mv review-status.tmp review-status.json
 fi
 rows="verify review"

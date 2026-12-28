@@ -16,6 +16,7 @@ on:
       - .github/workflows/copilot-checks.yml
       - .github/workflows/factory-read-review.yml
       - .github/workflows/factory-tests.yml
+      - .github/workflows/factory-vm-selftest.yml
   workflow_dispatch:
 
 permissions: {}

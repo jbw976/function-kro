@@ -50,7 +50,7 @@ if [ -f "${REVIEW:-}/meta.json" ]; then
   review=$(jq -cn --argjson finished "$finished" --argjson why "$why" --argjson c "$cost" --argjson on_pr "$on_pr" \
     --arg model "$model" --arg job "${REVIEW_RESULT:-unknown}" \
     '{job: $job, finished: $finished, why: $why, on_pr: $on_pr, model: $model}
-     + ($c | {conclusion, num_turns, total_cost_usd, duration_ms, model_requests, model_count_tokens, model_spent_usd, model_refused, check, commands})')
+     + ($c | {conclusion, num_turns, total_cost_usd, duration_ms, model_requests, model_count_tokens, model_spent_usd, model_refused, model_drained, check, commands})')
 fi
 jq -n --arg pr "$PR" --arg issue "$ISSUE" --arg sha "$HEAD_SHA" --arg run "$RUN_URL" \
   --argjson verify "$verdict" --argjson review "$review" --argjson findings "$findings" '
@@ -72,6 +72,14 @@ jq -c -L "$lib" --slurpfile v verify-status.json --arg job "${REVIEW_RESULT:-unk
   --arg vjob "${VERIFY_RESULT:-unknown}" --argjson cancelled "${RUN_CANCELLED:-false}" \
   'include "statuses"; review_status({job: $job, verify_job: $vjob, verify_short: $v[0].short, cancelled: $cancelled})' \
   result.json > review-status.json
+# vm-run.sh waits for the guard to finish reading answers before it takes the
+# guard's numbers, and gives up after five minutes. When it gave up, the
+# spend in the ledger is less than the review cost, and the row says so.
+if [ "$(jq -r '.review.model_drained' result.json)" = false ]; then
+  jq -c '(.description + " (the guard'"'"'s spend is a lower bound)") as $d
+    | if ($d | length) <= 140 then .description = $d else . end' review-status.json > review-status.tmp
+  mv review-status.tmp review-status.json
+fi
 rows="verify review"
 # verify's job succeeded but this job couldn't read its verdict (the download
 # failed): the verified job already posted verify's row from the verdict, so
@@ -180,7 +188,7 @@ jq -n --arg sha "$HEAD_SHA" --arg c "$conclusion" --arg title "$title" --slurpfi
        "**verify:** " + (if $l.verify.unread then $l.verify.unread else ([$l.verify.checks | to_entries[] | "\(.key) \(.value)"] | join(", ")) end),
        ($l.verify.reasons[] | "- not done: \(.)"),
        "",
-       "**review:** " + (if $l.review == null then "didn'"'"'t run" else "finished=\($l.review.finished), cost \(if $l.review.total_cost_usd == null then "unknown" else "$\($l.review.total_cost_usd)" end), model requests \($l.review.model_requests // "unknown") (guard counted \(if $l.review.model_spent_usd == null then "unknown" else "$\($l.review.model_spent_usd)" end)), tool check: \($l.review.check // "unknown")" end),
+       "**review:** " + (if $l.review == null then "didn'"'"'t run" else "finished=\($l.review.finished), cost \(if $l.review.total_cost_usd == null then "unknown" else "$\($l.review.total_cost_usd)" end), model requests \($l.review.model_requests // "unknown") (guard counted \(if $l.review.model_spent_usd == null then "unknown" else "\(if $l.review.model_drained == false then "at least " else "" end)$\($l.review.model_spent_usd)" end)\(if $l.review.model_drained == false then ", a lower bound: it was still reading answers when its numbers were taken" else "" end)), tool check: \($l.review.check // "unknown")" end),
        ($f[] | "- \(.severity) `\(.path):\(.line)`: \(.body | tostring | .[0:200])")
      ] | join("\n")),
      text: ("Ledger:\n\n```json\n" + ($l | tostring) + "\n```")}}' > check-run.json

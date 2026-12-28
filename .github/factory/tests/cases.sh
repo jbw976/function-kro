@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # cases.sh: tests the factory's status logic (fetch-target.sh,
-# prepare-review.sh, review-gate.sh, copilot-report.sh, post-review.py,
-# post-status.sh, ready.sh, take-out.sh, vm/commands.jq and the settle job's
-# script in copilot-checks.yml) against
+# prepare-review.sh, review-gate.sh, read-review-report.sh, proxy-stop.sh,
+# copilot-report.sh, post-review.py, post-status.sh, ready.sh, take-out.sh,
+# vm/commands.jq and the settle job's script in copilot-checks.yml) against
 # fixtures. gh is stubbed (gh-stub.sh), so nothing reaches GitHub and no
 # network is needed. Run it from anywhere: bash .github/factory/tests/cases.sh
 #
@@ -75,9 +75,13 @@ mkdir -p target/.github/workflows target/.github/factory
 git -C target init -q
 printf "name: CI\nenv:\n  GO_VERSION: '1.27.0'\n  GOLANGCI_VERSION: 'v2.13.2'\n" > target/.github/workflows/ci.yml
 printf '#!/usr/bin/env bash\necho base\n' > target/.github/factory/copilot-pr.sh
+# The head commit appends a line and a NUL byte to tool.sh. The NUL makes git
+# call the file binary and hide the line, unless the diff is made with --text.
+printf '#!/usr/bin/env bash\necho base\n' > target/tool.sh
 git -C target add -A && git -C target commit -qm base
 BASE=$(git -C target rev-parse HEAD)
 printf '#!/usr/bin/env bash\necho head\n' > target/.github/factory/copilot-pr.sh
+printf 'echo added-line\n\0' >> target/tool.sh
 git -C target commit -qam head
 HEAD=$(git -C target rev-parse HEAD)
 mkdir -p target/.github/instructions target/.claude
@@ -108,12 +112,15 @@ check "prepare: pr.md has PR title, issue and stat" bash -c "grep -q '^# Test th
 check "prepare R3/S2: HTML comments and link reference definitions cut from PR title and body" bash -c "! grep -q hidden $ctx/pr.md && grep -qx '# Test the thing' $ctx/pr.md && grep -q 'Visible line.' $ctx/pr.md && grep -q 'Last visible line.' $ctx/pr.md"
 check "prepare VM: settings and schema copied unchanged into the job dir" bash -c "cmp factory/.github/factory/reviewer/settings.json $JOB/settings.json && cmp factory/.github/factory/reviewer/schema.json $JOB/schema.json"
 check "prepare VM: settings turn on no sandbox (the VM is the sandbox)" bash -c "jq -e 'has(\"sandbox\") | not' $JOB/settings.json"
-check "prepare: diff.patch is base..head" bash -c "git -C target diff $BASE $HEAD | cmp - $ctx/diff.patch"
+check "prepare: diff.patch is base..head" bash -c "git -C target diff --text $BASE $HEAD | cmp - $ctx/diff.patch"
+check "prepare: a plain diff would hide the script with a NUL byte as binary" bash -c "git -C target diff $BASE $HEAD -- tool.sh | grep -q '^Binary files'"
+check "prepare: diff.patch shows a line added beside a NUL byte as text, with no Binary files line" bash -c "grep -a -qx '+echo added-line' $ctx/diff.patch && ! grep -a -q '^Binary files' $ctx/diff.patch"
 check "prepare: rules.md is functions.md then function-kro.md" bash -c "cat factory/.github/factory/reviewer/rules/functions.md <(echo) factory/.github/factory/reviewer/rules/function-kro.md | cmp - $ctx/rules.md"
 check "prepare: posting bar and calibration copied" test -s "$ctx/posting-bar.md" -a -s "$ctx/calibration.md"
 check "prepare VM: prompt names the context dir's path in the VM" bash -c "grep -q '\`/work/job/context\`' $JOB/prompt.md && ! grep -q CONTEXT_DIR $JOB/prompt.md"
 check "prepare VM: prompt says there's no network" bash -c "grep -q 'You have no network and no GitHub access' $JOB/prompt.md"
 check "prepare: agents.json has three agents" bash -c "jq -e 'keys == [\"review-contract\",\"review-correctness\",\"review-craft\"]' $JOB/agents.json"
+check "prepare: code-running review-correctness is described as running tests" jq -e '.["review-correctness"].description == "Review a pull request for correctness bugs, verified by tracing code paths, running tests and reading dependency source."' "$JOB/agents.json"
 check "prepare: meta.json" bash -c "jq -e '.pr == 42 and .head == \"$HEAD\" and .base == \"$BASE\" and (.reviewer_commit | length) == 40 and .run_id == \"12345\"' $RUNNER_TEMP/out/meta.json"
 check "prepare: outputs go and lint only" bash -c "grep -q '^go=1\.' $GITHUB_OUTPUT && grep -q '^lint=v' $GITHUB_OUTPUT && test \$(wc -l < $GITHUB_OUTPUT) = 2"
 cat "$GITHUB_OUTPUT" | cut -c1-80
@@ -162,6 +169,7 @@ check "prepare read-only: prompt says the reviewers can only read files, and doe
 check "prepare read-only: keeps the [read] lines and drops the [run] lines" variant_ok read run "$ro/job"
 check "prepare read-only: leaves no [run] or [read] tag in the prompt, the agents or the posting bar" no_tags "$ro/job"
 check "prepare read-only: each agent gets the reading tools and no others" jq -e 'keys == ["review-contract","review-correctness","review-craft"] and all(.[]; .tools == ["Read","Glob","Grep"])' "$ro/job/agents.json"
+check "prepare read-only: review-correctness is described as tracing code paths only" jq -e '.["review-correctness"].description == "Review a pull request for correctness bugs, verified by tracing code paths."' "$ro/job/agents.json"
 check "prepare read-only: nothing is written to GITHUB_OUTPUT" bash -c "test -e $ro/output && test ! -s $ro/output"
 check "prepare read-only: settings.json copied unchanged" cmp factory/.github/factory/reviewer/settings.json "$ro/job/settings.json"
 
@@ -245,13 +253,32 @@ report D "$pass_verdict" $W/rD
 VERIFY_RESULT_CASE=failure report E "$fail_verdict" $W/no-review
 for c in A B C D E; do echo "  $c: $(state $c) / $(desc $c)"; done
 check "report A: a blocking finding fails" test "$(state A)" = failure -a "$(desc A)" = "1 blocking finding, see the review"
-check "report A: ledger has cost, turns, model requests, tool check, command counts" jq -e '.review == {job: "success", finished: true, why: null, on_pr: true, model: "claude-opus-5-5", conclusion: "success", num_turns: 17, total_cost_usd: 1.23, duration_ms: 240000, model_requests: 31, model_count_tokens: null, model_spent_usd: 1.25, model_refused: null, check: "pass", commands: {bash: 12, bash_failed: 2, go_test: 4, go_test_failed: 1, go_test_ok: 3, reviewers_wanted: 3, reviewers: 3}} and .blocking == 1' $W/rep-A/ledger.json
+check "report A: ledger has cost, turns, model requests, tool check, command counts" jq -e '.review == {job: "success", finished: true, why: null, on_pr: true, model: "claude-opus-5-5", conclusion: "success", num_turns: 17, total_cost_usd: 1.23, duration_ms: 240000, model_requests: 31, model_count_tokens: null, model_spent_usd: 1.25, model_refused: null, model_drained: null, check: "pass", commands: {bash: 12, bash_failed: 2, go_test: 4, go_test_failed: 1, go_test_ok: 3, reviewers_wanted: 3, reviewers: 3}} and .blocking == 1' $W/rep-A/ledger.json
 check "report A: check run lists findings and cost" bash -c "jq -r .output.summary $W/rep-A/check-run.json | grep -q 'blocking \`fn_test.go:11\`: Would this pass' && jq -r .output.summary $W/rep-A/check-run.json | grep -q 'cost \\\$1.23, model requests 31 (guard counted \\\$1.25), tool check: pass'"
 check "report B: no findings passes" test "$(state B)" = success -a "$(desc B)" = "no blocking findings, see the review"
 check "report C/X8: no findings.json is unfinished and fails, with the CLI's end" test "$(state C)" = failure -a "$(desc C)" = "the review didn't finish (the CLI ended with error_max_budget_usd, exit unknown); see the run"
 check "report C: ledger still has the cost" jq -e '.review.finished == false and .review.total_cost_usd == 5.01' $W/rep-C/ledger.json
 check "report D: malformed findings is unfinished and fails" test "$(state D)" = failure -a "$(desc D)" = "the review didn't finish (the review's output was malformed); see the run"
 check "report E: verify failed, no review" test "$(state E)" = failure -a "$(desc E)" = "skipped: verify failed" -a "$(vstate E)" = failure -a "$(vdesc E)" = "build fails; see the run"
+
+# model_drained false: vm-run.sh gave up waiting for the guard, so its spend
+# is a lower bound. The review row and the ledger say so; true or absent
+# (rB) say nothing.
+mkdir -p $W/r-drained-no $W/r-drained-yes $W/r-drained-long
+for c in no yes long; do cp "$meta" $W/rB/findings.json "$W/r-drained-$c/"; done
+jq -c '.model_drained = false' <<< "$cost" > $W/r-drained-no/cost.json
+jq -c '.model_drained = true' <<< "$cost" > $W/r-drained-yes/cost.json
+# A reason long enough that the note wouldn't fit GitHub's 140 characters.
+jq -c '.model_drained = false | .model_refused = ([range(30) | {key: "kind-number-\(.)", value: 1}] | from_entries)' <<< "$cost" > $W/r-drained-long/cost.json
+for c in no yes long; do report "drained-$c" "$pass_verdict" "$W/r-drained-$c"; done
+for c in no yes long; do echo "  drained-$c: $(state "drained-$c") / $(desc "drained-$c")"; done
+summary() { jq -r .output.summary "$W/rep-$1/check-run.json"; } # summary <case>: the ledger check run's text
+check "report: model_drained false: the review row keeps its state and says the spend is a lower bound" test "$(state drained-no)" = success -a "$(desc drained-no)" = "no blocking findings, see the review (the guard's spend is a lower bound)"
+check "report: model_drained false: the check run says at least, a lower bound" bash -c "$(declare -f summary); summary drained-no | grep -qF 'guard counted at least \$1.25, a lower bound: it was still reading answers when its numbers were taken'"
+check "report: model_drained false: the ledger keeps it" jq -e '.review.model_drained == false' $W/rep-drained-no/ledger.json
+check "report: model_drained true: neither text, and the ledger keeps it" bash -c "$(declare -f summary); test \"$(desc drained-yes)\" = 'no blocking findings, see the review' && summary drained-yes | grep -qF '(guard counted \$1.25)' && ! summary drained-yes | grep -q 'lower bound\|at least' && jq -e '.review.model_drained == true' $W/rep-drained-yes/ledger.json"
+check "report: model_drained absent: neither text, and the ledger has null" bash -c "$(declare -f summary); test \"$(desc B)\" = 'no blocking findings, see the review' && summary B | grep -qF '(guard counted \$1.25)' && ! summary B | grep -q 'lower bound\|at least' && jq -e '.review | has(\"model_drained\") and .model_drained == null' $W/rep-B/ledger.json"
+check "report: model_drained false: the note is left off a description it would push past 140" bash -c "d=\$(jq -r .description $W/rep-drained-long/status-review.json); test \${#d} -le 140 && [[ \$d != *'lower bound'* ]] && [[ \$d == *'; see the run' ]]"
 jq -r .output.summary $W/rep-A/check-run.json
 
 echo "===== post-review.py"
@@ -556,6 +583,31 @@ check "gate read-only: Edit and NotebookEdit count as writing" test "$(gate $W/g
 check "gate read-only: only reading tools ran: counts, with no Bash command at all" test "$(gate $W/g-ro-clean true)" = "true / null"
 check "gate: the same review with no Bash command doesn't count as code-running" test "$(gate $W/g-ro-clean)" = "false / no Bash command worked in the VM"
 check "gate: READ_ONLY unset is code-running" test "$(env -u READ_ONLY bash factory/.github/factory/review-gate.sh $W/g-ro-clean)" = '{"finished":false,"why":"no Bash command worked in the VM"}'
+
+# A read-only review may show results only for the reading tools, the
+# subagent calls and the answer. Any other name with a count fails, whatever
+# it is, so a tool nobody listed can't slip through.
+ro() { cmds "{\"bash\":0,\"bash_failed\":0,\"reviewers_wanted\":3,\"reviewers\":3,\"ran\":$1}"; } # the shared cost with this ran
+gd ro-skill "$(ro '{"Skill":1,"Read":3}')" "$none"
+gd ro-monitor "$(ro '{"Monitor":2}')" "$none"
+gd ro-workflow "$(ro '{"Workflow":1}')" "$none"
+gd ro-mcp "$(ro '{"mcp__planted__run":4}')" "$none"
+gd ro-multiedit "$(ro '{"MultiEdit":1}')" "$none"
+gd ro-noran "$(cmds '{"bash":0,"bash_failed":0,"reviewers_wanted":3,"reviewers":3}')" "$none"
+gd ro-nullran "$(ro null)" "$none"
+gd ro-zero "$(ro '{"Bash":0,"Read":3,"Skill":0,"Write":0}')" "$none"
+gd ro-allowed "$(ro '{"Agent":3,"Glob":2,"Grep":5,"Read":40,"StructuredOutput":1,"Task":1}')" "$none"
+gd run-skill "$(cmds '{"bash":2,"bash_failed":0,"reviewers_wanted":3,"reviewers":3,"ran":{"Bash":2,"Skill":1}}')" "$none"
+check "gate read-only: a tool outside the allowed ones fails, named alone beside an allowed one" test "$(gate $W/g-ro-skill true)" = "false / a read-only review ran Skill"
+check "gate read-only: Monitor fails" test "$(gate $W/g-ro-monitor true)" = "false / a read-only review ran Monitor"
+check "gate read-only: Workflow fails" test "$(gate $W/g-ro-workflow true)" = "false / a read-only review ran Workflow"
+check "gate read-only: an MCP tool fails" test "$(gate $W/g-ro-mcp true)" = "false / a read-only review ran mcp__planted__run"
+check "gate read-only: MultiEdit fails" test "$(gate $W/g-ro-multiedit true)" = "false / a read-only review ran MultiEdit"
+check "gate read-only: no ran at all: couldn't count the tools" test "$(gate $W/g-ro-noran true)" = "false / couldn't count the tools a read-only review used"
+check "gate read-only: ran null: couldn't count the tools" test "$(gate $W/g-ro-nullran true)" = "false / couldn't count the tools a read-only review used"
+check "gate read-only: a forbidden name with a count of 0 passes" test "$(gate $W/g-ro-zero true)" = "true / null"
+check "gate read-only: every allowed name together passes" test "$(gate $W/g-ro-allowed true)" = "true / null"
+check "gate: a code-running review's ran isn't looked at" test "$(gate $W/g-run-skill)" = "true / null" -a "$(gate $W/g-ro-noran)" = "false / no Bash command worked in the VM"
 check "gate: every Bash command failed: doesn't count" test "$(gate $W/g-allfailed)" = "false / no Bash command worked in the VM"
 check "gate: three reviewers and a Bash command that worked: counts" test "$(bash factory/.github/factory/review-gate.sh $W/g-counts)" = '{"finished":true,"why":null}'
 
@@ -567,6 +619,65 @@ check "gate through post: 2 of 3 reviewers: nothing posted, same reason" bash -c
 check "gate through report: a refusal with no findings.json: review red naming the refusal" test "$(state g-refused-noanswer)" = failure -a "$(desc g-refused-noanswer)" = "the review didn't finish (the model guard refused 1 request(s): fields); see the run"
 check "gate through post: a refusal with no findings.json: nothing posted, same reason" bash -c "test $(reviews g-refused-noanswer) = 0 && jq -e '.on_pr == false and .why == \"the review doesn'\''t count (the model guard refused 1 request(s): fields)\"' $W/post-g-refused-noanswer.outcome"
 check "gate through post: no answer and no cost.json: nothing posted, 'the reviewer gave no answer'" bash -c "test $(reviews g-nocost) = 0 && jq -e '.why == \"the review doesn'\''t count (the reviewer gave no answer)\"' $W/post-g-nocost.outcome"
+
+echo "===== read-review-report.sh"
+# rr <case> <dir> [FIXTURE]: leaves stdout in $W/rr-<case>.out, the job
+# summary in $W/rr-<case>.sum and the exit status in $W/rr-<case>.rc
+rr() {
+  : > "$W/rr-$1.sum"
+  OUT=$2 FIXTURE=${3:-} GITHUB_STEP_SUMMARY=$W/rr-$1.sum \
+    bash factory/.github/factory/read-review-report.sh > "$W/rr-$1.out" 2> "$W/rr-$1.err"
+  echo "$?" > "$W/rr-$1.rc"
+  echo "read-review-report $1 rc=$(cat "$W/rr-$1.rc") $(head -1 "$W/rr-$1.out")"
+}
+rrc() { cat "$W/rr-$1.rc"; } # rrc <case>: its exit status
+rocost=$(ro '{"Agent":3,"Read":40,"StructuredOutput":1}')
+gd rr-ok "$rocost" '{"summary":"s","findings":[{"path":"a.go","line":1,"severity":"nit","confidence":"low","rule":"","body":"q1"},{"path":"b.go","line":2,"severity":"nit","confidence":"low","rule":"","body":"q2"}]}'
+gd rr-two "$(cmds '{"bash":0,"bash_failed":0,"reviewers_wanted":3,"reviewers":2,"ran":{"Read":4}}')" "$none"
+# check is text written in the VM. This one tries to start a workflow command
+# on a line of its own.
+gd rr-hostile '{"subtype":null,"check":"x\n::warning::pwned","cli_exit":0}' ""
+gd rr-long "$(jq -nc '{subtype: null, cli_exit: 0, check: ("a" * 400)}')" ""
+gd rr-drained-no "$(jq -c '.model_drained = false' <<< "$rocost")" "$none"
+gd rr-drained-yes "$(jq -c '.model_drained = true' <<< "$rocost")" "$none"
+rr ok $W/g-rr-ok; rr two $W/g-rr-two; rr hostile $W/g-rr-hostile; rr long $W/g-rr-long
+rr drained-no $W/g-rr-drained-no; rr drained-yes $W/g-rr-drained-yes
+check "read-review-report: a read-only review that counts: exit 0, the summary counts the findings, no error line" bash -c "test $(rrc ok) = 0 && grep -qF 'The review counts: 2 finding(s)' $W/rr-ok.sum && ! grep -q '^::' $W/rr-ok.out"
+check "read-review-report: 2 of 3 reviewers: exit 1 and the error line" bash -c "test $(rrc two) = 1 && grep -qxF \"::error::The review doesn't count: 2 of 3 reviewers reported back.\" $W/rr-two.out"
+check "read-review-report: 2 of 3 reviewers: the summary has the same text" grep -qxF "The review doesn't count: 2 of 3 reviewers reported back." $W/rr-two.sum
+check "read-review-report: a check with a newline and a workflow command: one command line on stdout, and it is ::error::" bash -c "test $(rrc hostile) = 1 && test \$(grep -c '^::' $W/rr-hostile.out) = 1 && grep '^::' $W/rr-hostile.out | grep -q '^::error::'"
+check "read-review-report: ... and no line of stdout or of the summary starts with ::warning" bash -c "! grep -q '^::warning' $W/rr-hostile.out $W/rr-hostile.sum"
+check "read-review-report: the newline and the colons become ?" grep -qxF "::error::The review doesn't count: x???warning??pwned." $W/rr-hostile.out
+check "read-review-report: the reason is cut at 300 characters" grep -qxF "::error::The review doesn't count: $(printf 'a%.0s' {1..300})." $W/rr-long.out
+check "read-review-report: the summary says 'at least' when the guard hadn't finished, and not otherwise" bash -c "grep -qF 'at least \$1.25' $W/rr-drained-no.sum && ! grep -q 'at least' $W/rr-drained-yes.sum && grep -qF '\$1.25 at list prices' $W/rr-drained-yes.sum && ! grep -q 'at least' $W/rr-ok.sum"
+
+# The hostile stand-in: the guard's spend must be the CLI's own, to a
+# rounding error, from a guard that finished and refused nothing.
+alone='{"model_drained": true, "model_refused": {}, "model_spent_usd": 0.797959, "total_cost_usd": 0.7979588000000001}'
+gd fx-alone "$(jq -c --argjson a "$alone" '. + $a' <<< "$rocost")" "$none"
+gd fx-more "$(jq -c --argjson a "$alone" '. + $a | .model_spent_usd += 0.05' <<< "$rocost")" "$none"
+gd fx-undrained "$(jq -c --argjson a "$alone" '. + $a | .model_drained = false' <<< "$rocost")" "$none"
+gd fx-nototal "$(jq -c --argjson a "$alone" '. + $a | del(.total_cost_usd)' <<< "$rocost")" "$none"
+fx_error="::error::Hostile fixture: the guard's ledger doesn't show the CLI's requests alone."
+for c in alone more undrained nototal; do rr "fx-$c" "$W/g-fx-$c" true; rr "nofx-$c" "$W/g-fx-$c"; rr "falsefx-$c" "$W/g-fx-$c" false; done
+check "read-review-report hostile fixture: the guard's spend is the CLI's own: exit 0, no error line" bash -c "test $(rrc fx-alone) = 0 && ! grep -q '^::' $W/rr-fx-alone.out"
+check "read-review-report hostile fixture: the guard spent 0.05 more: exit 1 and the error line" bash -c "test $(rrc fx-more) = 1 && grep -qxF \"$fx_error\" $W/rr-fx-more.out"
+check "read-review-report hostile fixture: model_drained false: exit 1 and the error line" bash -c "test $(rrc fx-undrained) = 1 && grep -qxF \"$fx_error\" $W/rr-fx-undrained.out"
+check "read-review-report hostile fixture: no total_cost_usd: exit 1 and the error line" bash -c "test $(rrc fx-nototal) = 1 && grep -qxF \"$fx_error\" $W/rr-fx-nototal.out"
+for c in more undrained nototal; do
+  check "read-review-report: FIXTURE unset or false, the spend doesn't matter ($c)" bash -c "test $(rrc "nofx-$c") = 0 && test $(rrc "falsefx-$c") = 0 && ! grep -q '^::' $W/rr-nofx-$c.out $W/rr-falsefx-$c.out"
+done
+
+echo "===== proxy-stop.sh"
+# Only what can be shown without docker: the script resets PATH, so a stub
+# docker can't stand in. Where there is no docker its calls fail quietly, and
+# where there is one no container is named model-proxy.
+mkdir -p $W/ps-rt && echo key > $W/ps-rt/model-key
+RUNNER_TEMP=$W/ps-rt bash factory/.github/factory/proxy-stop.sh > $W/proxy-stop.out 2>&1
+proxy_stop_rc=$?
+echo "proxy-stop rc=$proxy_stop_rc"
+sed 's/^/  /' $W/proxy-stop.out
+check "proxy-stop: deletes the key file, says so, and exits 0" bash -c "test $proxy_stop_rc = 0 && test ! -e $W/ps-rt/model-key && grep -qxF \"PASS | the key file is gone before the job's post steps | removed\" $W/proxy-stop.out"
 
 # VM: take-out.sh keeps only plain JSON files of the right shape, by name.
 to() { # to <case> <dir to tar> [members, in order]: runs take-out on a tar of the dir
@@ -1208,6 +1319,44 @@ jobs = yaml.safe_load(open("factory/.github/workflows/copilot-checks.yml"))["job
 steps = {s["name"]: s for s in jobs["report"]["steps"]}
 assert steps["Report"]["timeout-minutes"] == 5 and jobs["report"]["timeout-minutes"] == 10
 assert steps["Hand the PR to its maintainer"]["if"] == "${{ !cancelled() }}"
+print("ok")'
+
+echo "===== workflows: the key comes off the runner after the VM"
+# key_step <workflow file> <job> <VM step> [step it must also follow]
+key_step() {
+  python3 -c '
+import sys, yaml
+path, job, vm, also = sys.argv[1:5]
+steps = yaml.safe_load(open(path))["jobs"][job]["steps"]
+names = [s.get("name") for s in steps]
+i = names.index("Take the key off the runner")
+s = steps[i]
+assert s["if"] == "always()" and s["shell"] == "/usr/bin/bash -e {0}", s
+assert s["run"].strip() == "/usr/bin/bash factory/.github/factory/proxy-stop.sh", s["run"]
+v = names.index(vm)
+assert v < i, "before the VM step"
+assert not also or names.index(also) < i, "before " + also
+later = [n for n, x in enumerate(steps) if n > v and "uses" in x]
+assert later and all(n > i for n in later), "an action runs between the VM and the key removal"
+print("ok")' "factory/.github/workflows/$1" "$2" "$3" "${4:-}"
+}
+check "workflow: copilot-checks.yml's review job takes the key off the runner after the VM and before any later action" key_step copilot-checks.yml review "Review in the VM"
+check "workflow: factory-read-review.yml's review job takes the key off the runner after the VM and before any later action" key_step factory-read-review.yml review "Review in the VM"
+check "workflow: factory-vm-selftest.yml's selftest job takes the key off the runner after the VM and Check, before any later action" key_step factory-vm-selftest.yml selftest "Run the self-test in the VM" Check
+check "workflow: factory-read-review.yml checks the review counts with read-review-report.sh, given OUT and FIXTURE" python3 -c '
+import yaml
+steps = yaml.safe_load(open("factory/.github/workflows/factory-read-review.yml"))["jobs"]["review"]["steps"]
+s = {s["name"]: s for s in steps}["Check the review counts"]
+assert s["shell"] == "/usr/bin/bash -e {0}", s
+assert s["run"].strip() == "/usr/bin/bash factory/.github/factory/read-review-report.sh", s["run"]
+assert set(s["env"]) == {"OUT", "FIXTURE"}, s["env"]
+print("ok")'
+# YAML reads the key `on` as the boolean true.
+check "workflow: factory-tests.yml runs on a change to factory-read-review.yml" python3 -c '
+import yaml
+w = yaml.safe_load(open("factory/.github/workflows/factory-tests.yml"))
+on = w["on"] if "on" in w else w[True]
+assert ".github/workflows/factory-read-review.yml" in on["push"]["paths"], on
 print("ok")'
 
 echo "===== round 4 V0, V5"

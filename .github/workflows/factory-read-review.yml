@@ -119,35 +119,24 @@ jobs:
           VM_TIMEOUT_MINUTES: "40"
         run: bash factory/.github/factory/vm-run.sh
 
-      # Whether the review counts. The reason can hold words from the VM, so
-      # only plain characters of it are printed. This step runs after the VM,
-      # as the user that can read the key, so its shell is named by path and
-      # it finds its tools as vm-run.sh does: the runner's default PATH has
-      # directories the VM's and the guard's users can write.
+      # Before any step we didn't write: actions/checkout's post step runs
+      # `git` found through the runner's default PATH, which has directories
+      # the guard's and the VM's users can write. So the key is gone from the
+      # runner before then (proxy-stop.sh).
+      - name: Take the key off the runner
+        if: always()
+        shell: /usr/bin/bash -e {0}
+        run: /usr/bin/bash factory/.github/factory/proxy-stop.sh
+
+      # Whether the review counts, and for the hostile fixture whether the
+      # CLI was the guard's only caller (read-review-report.sh). After the VM,
+      # so its shell is named by path.
       - name: Check the review counts
         shell: /usr/bin/bash -e {0}
         env:
           OUT: ${{ runner.temp }}/out
-          READ_ONLY: "true"
-        run: |
-          export PATH=/usr/sbin:/usr/bin:/sbin:/bin
-          gate=$(bash factory/.github/factory/review-gate.sh "$OUT")
-          why=$(jq -r '.why // "the reviewer gave no answer"' <<< "$gate" | tr -c "A-Za-z0-9 ._/,:()'\n-" '?')
-          {
-            echo "### Read-only review"
-            echo
-            if [ "$(jq -r .finished <<< "$gate")" = true ]; then
-              echo "The review counts: $(jq '.findings | length' "$OUT/findings.json") finding(s), in the \`read-review\` artifact."
-            else
-              echo "The review doesn't count: ${why}."
-            fi
-            echo
-            echo "Guard: $(jq -r '"\(.model_requests) requests forwarded, $\(.model_spent_usd) at list prices, refused \(.model_refused | tostring | gsub("[^A-Za-z0-9 :,{}\"-]"; "?"))"' "$OUT/cost.json"). The CLI's own count: \$$(jq -r '.total_cost_usd | numbers' "$OUT/cost.json")."
-          } >> "$GITHUB_STEP_SUMMARY"
-          if [ "$(jq -r .finished <<< "$gate")" != true ]; then
-            echo "::error::The review doesn't count: ${why}."
-            exit 1
-          fi
+          FIXTURE: ${{ inputs.hostile-fixture }}
+        run: /usr/bin/bash factory/.github/factory/read-review-report.sh
 
       # The transcript never leaves the VM. The artifact holds the answer,
       # the counters and meta.json, and anyone can download it on a public

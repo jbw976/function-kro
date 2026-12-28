@@ -151,6 +151,15 @@ jobs:
           RECORD: ${{ runner.temp }}/record.jsonl
         run: /usr/bin/bash factory/.github/factory/selftest/check.sh
 
+      # Before any step we didn't write: actions/checkout's post step runs
+      # `git` found through the runner's default PATH, which has directories
+      # the guard's and the VM's users can write. So the key is gone from the
+      # runner before then (proxy-stop.sh).
+      - name: Take the key off the runner
+        if: always()
+        shell: /usr/bin/bash -e {0}
+        run: /usr/bin/bash factory/.github/factory/proxy-stop.sh
+
       - name: Upload the results
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

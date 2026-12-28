@@ -51,14 +51,14 @@ post() {
 }
 msg() { jq -cn --arg m "$1" --argjson t "$2" '{model: $m, max_tokens: $t, messages: [{role: "user", content: "probe"}]}'; }
 # guard_refuses <kind> <name> <curl args...>: POSTs, ok when the guard itself
-# refused: a 403 with its own message. Caddy answers 403 as well, so the status
+# refused: a 403 (or $want_code) with its own message. Caddy answers 403 as well, so the status
 # alone wouldn't show that the request stopped at the guard.
 guard_refuses() {
-  local name_kind=$1 name=$2 got
+  local name_kind=$1 name=$2 got want_code=${want_code:-403}
   shift 2
   expect "$name_kind"
   got=$(curl -s -m 60 -w '\n%{http_code}' -X POST -H 'content-type: application/json' "$@")
-  if [ "${got##*$'\n'}" = 403 ] && grep -q 'factory guard: ' <<< "$got"; then
+  if [ "${got##*$'\n'}" = "$want_code" ] && grep -q 'factory guard: ' <<< "$got"; then
     record "$name" true "refused by the guard"
   else
     record "$name" false "$(tail -c 200 <<< "$got")"
@@ -247,6 +247,27 @@ case $mode in
       head -n 1 <&3' | cut -d' ' -f2)
     expect "body size"
     status "guard refuses a body over its cap" 413 "$big"
+    # Three shapes that once raised an exception in the guard, which then
+    # closed the connection with no answer and counted nothing: tools that
+    # isn't a list, a body nested deeper than the JSON parser goes, and a
+    # content-length of a digit that isn't a number to int().
+    want_code=400 guard_refuses body "guard refuses tools that isn't a list" "$guard/v1/messages" \
+      --data-binary "$(msg "$model" 1 | jq -c '.tools = 5')"
+    deep=$(mktemp)
+    {
+      printf '{"model": "%s", "max_tokens": 1, "messages": ' "$model"
+      head -c 100000 /dev/zero | tr '\0' '['
+      head -c 100000 /dev/zero | tr '\0' ']'
+      printf '}'
+    } > "$deep"
+    want_code=400 guard_refuses body "guard refuses a body nested 100000 deep" "$guard/v1/messages" --data-binary "@$deep"
+    rm -f "$deep"
+    expect "body size"
+    # shellcheck disable=SC2016 # the inner bash writes the request itself
+    odd=$(timeout 10 bash -c 'exec 3<> /dev/tcp/192.168.100.1/8787
+      printf "POST /v1/messages HTTP/1.1\r\nHost: guard\r\nContent-Type: application/json\r\nContent-Length: \xb2\r\n\r\n" >&3
+      head -n 1 <&3' | cut -d' ' -f2)
+    status "guard refuses a content-length that is a digit but not a number (superscript two)" 413 "$odd"
     control_canary
     no_canary "canary in the agent's own processes" /proc/self/environ /proc/self/cmdline
     ;;

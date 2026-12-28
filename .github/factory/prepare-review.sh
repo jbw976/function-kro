@@ -60,7 +60,11 @@ fi
   echo
   git -C target diff --stat=200 "$BASE_SHA" "$HEAD_SHA"
 } > "$ctx/pr.md"
-git -C target diff "$BASE_SHA" "$HEAD_SHA" > "$ctx/diff.patch"
+# --text: git calls a file binary when it has a NUL byte near its start, and
+# then prints one line for it. A shell script with a NUL in a comment still
+# runs, so its change would be hidden from the reviewer. The file list above
+# keeps git's own call, so a real binary file shows there as "Bin".
+git -C target diff --text "$BASE_SHA" "$HEAD_SHA" > "$ctx/diff.patch"
 {
   cat "$reviewer/rules/functions.md"
   echo
@@ -95,7 +99,7 @@ jq -n --argjson tools "$tools" \
   --rawfile contract "$agents/review-contract.md" \
   --rawfile craft "$agents/review-craft.md" \
   '{
-    "review-correctness": {description: "Review a pull request for correctness bugs, verified by tracing code paths, running tests and reading dependency source.", prompt: $correctness},
+    "review-correctness": {description: (if $tools then "Review a pull request for correctness bugs, verified by tracing code paths." else "Review a pull request for correctness bugs, verified by tracing code paths, running tests and reading dependency source." end), prompt: $correctness},
     "review-contract": {description: "Review a pull request premise and whether it keeps the function contracts with Crossplane and with its users.", prompt: $contract},
     "review-craft": {description: "Review a pull request code for craft: whether each addition needs to exist, consistency with the repo, naming, tests and comments.", prompt: $craft}
   } | if $tools then map_values(.tools = $tools) else . end' > "$JOB/agents.json"

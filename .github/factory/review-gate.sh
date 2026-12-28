@@ -21,9 +21,11 @@
 # - Code-running: more Bash commands ran than failed. Reviewers whose commands
 #   all failed answered from reading alone, which is what a VM whose tools
 #   don't work looks like.
-# - Read-only: no tool that runs a program or writes a file returned a result.
-#   The CLI is started without those tools, so one that worked means the
-#   read-only setup didn't hold.
+# - Read-only: the only tools that returned a result are the reading tools,
+#   the subagent tool and the one that takes the answer. The CLI is started
+#   with no others, so any other tool that worked, whatever it is called,
+#   means the read-only setup didn't hold. No per-tool counts means we can't
+#   tell, and that fails too.
 # Without counts (the VM's counter failed, or no cost.json) we can't tell, so
 # the review doesn't count either, under its own reason.
 set -euo pipefail
@@ -54,8 +56,12 @@ jq -cn --argjson c "$cost" --arg shape "$shape" --argjson read_only "${READ_ONLY
      elif ($k.reviewers_wanted | num) < 1 or ($k.reviewers | num) < ($k.reviewers_wanted | num) then
        "\($k.reviewers | num) of \($k.reviewers_wanted | num) reviewers reported back"
      elif $read_only then
-       [($k.ran // {} | objects | to_entries[]) | select(.key | IN("Bash", "Edit", "Write", "NotebookEdit")) | select((.value | num) > 0) | .key] as $ran
-       | if ($ran | length) > 0 then "a read-only review ran \($ran | join(", "))" else "" end
+       if ($k.ran | type) != "object" then "couldn'"'"'t count the tools a read-only review used"
+       else
+         [$k.ran | to_entries[] | select(.key | IN("Read", "Glob", "Grep", "Agent", "Task", "StructuredOutput") | not)
+           | select(.value != 0) | .key] as $ran
+         | if ($ran | length) > 0 then "a read-only review ran \($ran | join(", "))" else "" end
+       end
      elif ($k.bash | num) > ($k.bash_failed | num) then ""
      else "no Bash command worked in the VM" end) as $why
   | {finished: ($why == ""), why: (if $why == "" then null else $why end)}'

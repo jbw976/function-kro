@@ -297,14 +297,16 @@ class Handler(BaseHTTPRequestHandler):
             return self.refuse(403, "path", "only POST /v1/messages and /v1/messages/count_tokens, bare or with ?beta=true")
         path = self.path.partition("?")[0]
         length = self.headers.get("content-length", "")
-        if not length.isdigit() or int(length) > MAX_BODY:
+        # isascii too: isdigit() is true for digits like "\u00b2" that int() won't take.
+        if not (length.isascii() and length.isdigit()) or int(length) > MAX_BODY:
             return self.refuse(413, "body size", "content-length %r isn't a number up to %d" % (length, MAX_BODY))
         raw = self.rfile.read(int(length))
         try:
             body = json.loads(raw, object_pairs_hook=unique_keys)
             model, max_tokens = body.get("model"), body.get("max_tokens")
-        except (ValueError, AttributeError) as e:
-            return self.refuse(400, "body", "body isn't a JSON object with unique keys: %s" % e)
+        except (ValueError, AttributeError, RecursionError) as e:
+            # RecursionError: a body nested deeper than the parser goes.
+            return self.refuse(400, "body", "body isn't a JSON object with unique keys: %s" % (e or type(e).__name__))
         if model != MODEL:
             return self.refuse(403, "model", "model %r isn't %r" % (model, MODEL))
         # count_tokens takes no max_tokens and generates nothing. For a
@@ -321,6 +323,8 @@ class Handler(BaseHTTPRequestHandler):
         # fetch, code execution), billed on top of the tokens. The CLI's own
         # tools are plain custom tools.
         tools = body.get("tools") or []
+        if not isinstance(tools, list):
+            return self.refuse(400, "body", "tools isn't a list")
         server = sorted({str(t.get("type")) if isinstance(t, dict) else "non-object"
                          for t in tools if not isinstance(t, dict) or t.get("type") not in (None, "custom")})
         if server:

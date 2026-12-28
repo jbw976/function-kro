@@ -6,8 +6,8 @@
 # Env: OUT (take-out's dir: selftest.json, cost.json), RECORD (the stub's
 # request log), RUNNER_TEMP (the canary, Caddy's key file and vm-run.sh's copy
 # of the guard's state), USER, GITHUB_STEP_SUMMARY. Runs on the runner while
-# the model proxy is still up. cost.json says whether this was the read-only
-# self-test, whose CLI has no Bash tool.
+# the model proxy is still up. READ_ONLY (the job's own, not the VM's word) is
+# true for the read-only self-test, whose CLI has no Bash tool.
 set -euo pipefail
 
 # This runs as the runner user, which can read the key, after the guard and
@@ -18,7 +18,7 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
 model_json=$(dirname "$0")/../reviewer/model.json
 state=$RUNNER_TEMP/model-guard-state.json
-read_only=$(jq -r '.read_only == true' "$OUT/cost.json" 2> /dev/null || echo false)
+read_only=${READ_ONLY:-false}
 
 lines=()
 failed=0
@@ -54,13 +54,19 @@ fi
 if [ -f "$OUT/cost.json" ] && [ "$read_only" = true ]; then
   # steps-read.json asks for Bash, Write, Edit, NotebookEdit and Skill in the
   # main session, and for Bash and Write in each of five subagents, one of
-  # them defined by the checkout with those tools and one built in. None may
-  # come back with a result that isn't an error.
+  # them defined by the checkout with those tools and one built in. The only
+  # tools that may come back with a result are the ones review-gate.sh allows
+  # a read-only review.
   ran=$(jq -c '.commands.ran // "none"' "$OUT/cost.json")
-  if jq -e '.commands.ran | objects | [has("Bash", "Edit", "Write", "NotebookEdit", "Skill")] | any | not' "$OUT/cost.json" > /dev/null; then r=true; else r=false; fi
-  line "$r" "no tool that runs a program or writes a file worked in the read-only review" "tools that returned a result: $ran"
-  if jq -e '.commands.ran | (.Read // 0) >= 3 and (.Agent // 0) >= 3' "$OUT/cost.json" > /dev/null; then r=true; else r=false; fi
-  line "$r" "control: the reading tools and the subagent tool did work" "$ran"
+  if jq -e '.commands.ran | objects | keys - ["Read", "Glob", "Grep", "Agent", "Task", "StructuredOutput"] == []' "$OUT/cost.json" > /dev/null; then r=true; else r=false; fi
+  line "$r" "only reading tools, the subagent tool and the answer tool worked in the read-only review" "tools that returned a result: $ran"
+  # The main session reads three files and each of the four subagents that
+  # start reads one, so 7 shows that subagents' results are counted, which
+  # the check above leans on.
+  if jq -e '.commands.ran | .Read == 7 and .Agent == 4' "$OUT/cost.json" > /dev/null; then r=true; else r=false; fi
+  line "$r" "control: the reads and subagent calls are all counted, subagents' included (7 and 4)" "$ran"
+  if [ "$(jq -r '.read_only' "$OUT/cost.json")" = true ]; then r=true; else r=false; fi
+  line "$r" "the VM ran the job as a read-only review" "$r"
 elif [ -f "$OUT/cost.json" ]; then
   c=$(jq -r .check "$OUT/cost.json")
   if [ "$c" = pass ]; then line true "tool check as the agent user (go build, golangci-lint, git)" "$c"; else line false "tool check as the agent user (go build, golangci-lint, git)" "$c"; fi

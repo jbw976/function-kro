@@ -319,6 +319,15 @@ jobs:
           VM_TIMEOUT_MINUTES: "40"
         run: bash factory/.github/factory/vm-run.sh
 
+      # Before any step we didn't write: actions/checkout's post step runs
+      # `git` found through the runner's default PATH, which has directories
+      # the guard's and the VM's users can write. So the key is gone from the
+      # runner before then (proxy-stop.sh).
+      - name: Take the key off the runner
+        if: always()
+        shell: /usr/bin/bash -e {0}
+        run: /usr/bin/bash factory/.github/factory/proxy-stop.sh
+
       # The transcript never leaves the VM, and the artifact, which anyone
       # can download on a public repo, holds only the answer, the counters
       # and meta.json.

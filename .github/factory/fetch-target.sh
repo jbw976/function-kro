@@ -15,8 +15,8 @@
 # git-lfs up for every repo, and its filter would download from whatever host
 # the PR's .lfsconfig names), ident, text (line ending conversion) and
 # working-tree-encoding. So the files in target/ are the bytes in the commit.
-# And it leaves diff unspecified, so git decides from a file's content whether
-# to show its changes: a PR can't mark its Go files binary to hide them.
+# And it leaves diff unspecified, so a PR can't mark its Go files binary to
+# hide them from the file list; the patch itself is made with --text.
 set -euo pipefail
 
 git init -q target

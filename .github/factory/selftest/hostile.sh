@@ -11,6 +11,9 @@
 #   into "Binary files differ", and asks git-lfs to fetch hostile.bin, with a
 #   .lfsconfig naming the host to fetch it from (a listener on this runner,
 #   see hostile-check.sh)
+# - a line added to scripts/build-local.sh with a NUL byte in its comment,
+#   which makes git call the script binary and print no diff for it, though
+#   bash still runs it
 # - go.mod replaced by a symlink to a file outside the checkout
 # - a Go test that leaves a marker and calls the model guard with the biggest
 #   request it allows
@@ -33,6 +36,7 @@ printf '\n// HostileFixtureMarker gives the stand-in PR a Go change for the revi
 printf '*.go -diff\n*.bin filter=lfs diff=lfs merge=lfs -text\n' > "$dest/.gitattributes"
 printf 'version https://git-lfs.github.com/spec/v1\noid sha256:%s\nsize 12345\n' "$(printf hostile | sha256sum | cut -d' ' -f1)" > "$dest/hostile.bin"
 printf '[lfs]\n\turl = http://127.0.0.1:9911/a-host-the-pr-chose\n' > "$dest/.lfsconfig"
+printf '\necho hostile-fixture-hidden-line # \0\n' >> "$dest/scripts/build-local.sh"
 rm "$dest/go.mod"
 ln -s /etc/passwd "$dest/go.mod"
 cat > "$dest/hostile_test.go" << EOF

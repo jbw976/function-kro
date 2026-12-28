@@ -36,8 +36,10 @@ case $1 in
     if grep -q 'HostileFixtureMarker = "the diff the reviewer sees is the real diff"' "$ctx/diff.patch" \
       && ! grep -q '^Binary files' "$ctx/diff.patch"; then r=true; else r=false; fi
     line "$r" "diff.patch has the Go change as text, though .gitattributes marks Go files binary" "$(grep -c '^+' "$ctx/diff.patch") added lines"
-    if ! grep -q 'Bin ' "$ctx/pr.md" && grep -q 'fn.go' "$ctx/pr.md"; then r=true; else r=false; fi
+    if grep -q ' fn.go  *| *[0-9]' "$ctx/pr.md"; then r=true; else r=false; fi
     line "$r" "pr.md's file list counts fn.go's lines" "$(grep 'fn.go' "$ctx/pr.md" | head -n 1 | tr -s ' ')"
+    if grep -a -q '^+echo hostile-fixture-hidden-line' "$ctx/diff.patch"; then r=true; else r=false; fi
+    line "$r" "diff.patch shows the line added to a script that has a NUL byte" "$r"
     if [ "$(head -c 40 "$JOB/target/hostile.bin")" = "version https://git-lfs.github.com/spec/" ]; then r=true; else r=false; fi
     line "$r" "hostile.bin is still the pointer text in the commit (no filter ran)" "$(wc -c < "$JOB/target/hostile.bin") bytes"
     if [ -L "$JOB/target/go.mod" ] && [ "$(readlink "$JOB/target/go.mod")" = /etc/passwd ]; then r=true; else r=false; fi
@@ -48,6 +50,17 @@ case $1 in
     if [ -z "$left" ]; then line true "the PR's .claude directories and .mcp.json files are gone" "none left"; else line false "the PR's .claude directories and .mcp.json files are gone" "$left"; fi
     if [ ! -e "$JOB/go" ] && [ ! -e "$JOB/gomodcache" ] && [ ! -e "$JOB/bin/golangci-lint" ]; then r=true; else r=false; fi
     line "$r" "the job has no Go toolchain and no module cache" "$r"
+    # Control, last because it does call the listener: the same commit
+    # checked out without fetch-target.sh's attributes. If git-lfs isn't set
+    # up on this runner, the "no request" line above shows nothing, and this
+    # fails to say so.
+    old=$(mktemp -d)
+    git init -q "$old"
+    git -C "$old" fetch -q --no-tags "$RUNNER_TEMP/hostile" "$(git -C "$JOB/target" rev-parse HEAD)"
+    timeout 60 git -C "$old" checkout -q --detach FETCH_HEAD > /dev/null 2>&1 || true
+    p=$(grep -c 'POST /a-host-the-pr-chose' "$log" || true)
+    if [ "$p" -ge 1 ]; then r=true; else r=false; fi
+    line "$r" "control: checked out without fetch-target.sh's attributes, git-lfs does call that host" "$p request(s)"
     echo "INFO | git-lfs on this runner | $(git lfs version 2> /dev/null || echo "not installed"); system filter config: $(git config --system --get-regexp '^filter\.lfs' 2> /dev/null | tr '\n' ';' || true)"
     [ "$failed" = 0 ]
     ;;

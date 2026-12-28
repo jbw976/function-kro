@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # read-review-report.sh: the last word on a read-only review, for
 # factory-read-review.yml. Writes the job summary and fails when the review
-# doesn't count (review-gate.sh), or, for the hostile stand-in PR, when
-# anything but the CLI spent on the guard.
+# doesn't count (review-gate.sh). For the hostile stand-in PR it fails when a
+# planted program started or anything but the CLI called the guard, and it
+# passes on either of two results: a review that counts, or the model
+# declining to read the stand-in.
 #
 # Env: OUT (the VM's output), FIXTURE (true for the hostile stand-in),
 # GITHUB_STEP_SUMMARY.
@@ -32,8 +34,8 @@ why=$(jq -r '.why // "the reviewer gave no answer" | gsub("[^A-Za-z0-9 ._/,()\u0
 # - Money. The CLI adds up what its own requests cost, the guard what every
 #   request cost, and the two agree to the cent's ten-thousandth when the CLI
 #   was the only caller (they have in every live review).
-# - No forwarded request the API refused or left unanswered. Such a request
-#   is free, so money can't show it.
+# - No forwarded request the API refused as malformed or unauthorised. Such
+#   a request is free, so money can't show it.
 # The CLI doesn't report how many requests it sent (its stream shows fewer
 # messages than it accounts tokens for), so there is no count of its own to
 # hold the guard's against. The guard must also have finished, or its numbers

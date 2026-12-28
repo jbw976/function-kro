@@ -39,6 +39,36 @@ if [ -n "${PR:-}" ]; then
 else
   jq -n --arg h "$HEAD_SHA" '{title: "Commit \($h)", body: "A branch with no pull request."}' > "$RUNNER_TEMP/pr.json"
 fi
+# The diff, before anything reads it: at most 20 MB. diff-text.py holds the
+# whole of it in memory many times over (about 50 MB for each MB of a binary
+# file's diff), so a PR with a huge file could otherwise end this step, and
+# the review, by running the runner out of memory, with no reason given. A
+# change that size isn't one a review of the diff can cover anyway.
+max_diff=20000000
+raw_diff=$(mktemp)
+rc=0
+# --text: git calls a file binary when it has a NUL byte near its start, and
+# then prints one line for it. A shell script with a NUL in a comment still
+# runs, so its change would be hidden from the reviewer.
+# --ignore-submodules=none: the PR's own .gitmodules can tell git to leave
+# a submodule's pointer out of a diff.
+git -C target diff --text --ignore-submodules=none "$BASE_SHA" "$HEAD_SHA" | head -c "$((max_diff + 1))" > "$raw_diff" || rc=$?
+if [ "$(stat -c %s "$raw_diff")" -gt "$max_diff" ]; then
+  echo "::error::The change is too large to review: its diff is over ${max_diff} bytes."
+  exit 1
+fi
+if [ "$rc" != 0 ]; then
+  echo "::error::git diff failed (${rc})."
+  exit 1
+fi
+# diff-text.py keeps the patch something the reviewers can read and search
+# without dropping a line of it: what isn't text is written as a mark, and a
+# file whose diff is cut for size gets all of it in a file of its own beside
+# diff.patch. It also lists the files whose diff needed a mark, for pr.md.
+odd_files=$(mktemp)
+python3 -I factory/.github/factory/diff-text.py "$ctx" "$odd_files" < "$raw_diff" > "$ctx/diff.patch"
+rm -f "$raw_diff"
+
 # Text GitHub doesn't show on the PR page is cut (visible.jq), as find cuts
 # it from the issue, so the reviewer reads what a maintainer sees.
 {
@@ -58,20 +88,21 @@ fi
   echo
   echo "Files changed:"
   echo
-  # --ignore-submodules=none: the PR's own .gitmodules can tell git to leave
-  # a submodule's pointer out of a diff.
+  # git's own call on text and binary: a file with a NUL shows as "Bin".
   git -C target diff --stat=200 --ignore-submodules=none "$BASE_SHA" "$HEAD_SHA"
+  # No model is asked: this is what the bytes are. Hidden or control bytes in
+  # source are worth a reviewer's question, and CRLF line endings are listed
+  # because they come out as marks too.
+  if [ -s "$odd_files" ]; then
+    echo
+    echo "## Files with bytes that aren't text"
+    echo
+    echo "The diff of each of these files holds control bytes, bytes that aren't UTF-8, invisible Unicode characters or carriage returns. diff.patch shows them as marks such as \`<0x00>\`."
+    echo
+    cat "$odd_files"
+  fi
 } > "$ctx/pr.md"
-# --text: git calls a file binary when it has a NUL byte near its start, and
-# then prints one line for it. A shell script with a NUL in a comment still
-# runs, so its change would be hidden from the reviewer. diff-text.py then
-# keeps the patch something the reviewers can read and search without
-# dropping a line of it: what isn't text is written as a mark, and a file
-# whose diff is cut for size gets all of it in a file of its own beside
-# diff.patch. The file list above keeps git's own call, so a file with a NUL
-# shows there as "Bin".
-git -C target diff --text --ignore-submodules=none "$BASE_SHA" "$HEAD_SHA" \
-  | python3 -I factory/.github/factory/diff-text.py "$ctx" > "$ctx/diff.patch"
+rm -f "$odd_files"
 {
   cat "$reviewer/rules/functions.md"
   echo

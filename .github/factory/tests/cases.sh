@@ -178,6 +178,8 @@ check "prepare read-only: review-correctness is described as tracing code paths 
 check "prepare read-only: nothing is written to GITHUB_OUTPUT" bash -c "test -e $ro/output && test ! -s $ro/output"
 check "prepare read-only: settings.json copied unchanged" cmp factory/.github/factory/reviewer/settings.json "$ro/job/settings.json"
 check "prepare: both prompts explain the [factory: lines and the diff-full files, and no longer promise the whole diff" bash -c "for f in $JOB/prompt.md $ro/job/prompt.md; do grep -qF '[factory:' \$f && grep -qF 'diff-full-' \$f && ! grep -qF 'the whole diff' \$f || exit 1; done"
+check "prepare: each agent's prompt, in both kinds of review, explains the [factory: lines, the diff-full files and pr.md's list" bash -c "for f in $JOB/agents.json $ro/job/agents.json; do jq -e 'length == 3 and all(.[]; .prompt | (contains(\"[factory:\") and contains(\"diff-full-\") and contains(\"pr.md\")))' \$f || exit 1; done"
+check "prepare: neither prompt speaks of a binary file with no text to show" bash -c "! grep -qF 'or that a file is binary with no text to show' $JOB/prompt.md $ro/job/prompt.md"
 
 # A branch with no PR and no task: PR and TASK empty, then unset.
 np=$W/nopr
@@ -206,11 +208,12 @@ new_ws() { # new_ws <dir>: a workspace with factory, and a target holding the CI
   git -C "$1/target" init -q
   cat target/.github/workflows/ci.yml > "$1/target/.github/workflows/ci.yml"
 }
-prep() { # prep <workspace> <name> <base> <head>: prepare-review.sh there, leaving $W/<name>/job/context
+prep() { # prep <workspace> <name> <base> <head>: prepare-review.sh there, leaving $W/<name>/job/context, log and rc
   mkdir -p "$W/$2"; : > "$W/$2/output"
   (cd "$1" && GH_TOKEN=x REPO=o/r PR="" BASE_SHA=$3 HEAD_SHA=$4 TASK="" \
-    RUNNER_TEMP=$W/$2 GITHUB_OUTPUT=$W/$2/output JOB=$W/$2/job bash factory/.github/factory/prepare-review.sh)
-  echo "prepare $2 rc=$?"
+    RUNNER_TEMP=$W/$2 GITHUB_OUTPUT=$W/$2/output JOB=$W/$2/job bash factory/.github/factory/prepare-review.sh) > "$W/$2/log" 2>&1
+  echo "$?" > "$W/$2/rc"
+  echo "prepare $2 rc=$(cat "$W/$2/rc")"
 }
 # cut_ok <context dir> <file> <next file> <limit> <diff-full name> <line>: the
 # file's diff in diff.patch is cut at a line end under the limit, with a note
@@ -267,22 +270,30 @@ p2=$W/odd-text/job/context/diff.patch
 p3=$c3/diff.patch
 s2=$(wc -c < "$p2"); s3=$(wc -c < "$p3")
 echo "  diff.patch: $s2 bytes without the blob, $s3 with it"
-check "diff-text: a 700000-byte file of random bytes adds under 20000 bytes to diff.patch" test "$((s3 - s2))" -gt 0 -a "$((s3 - s2))" -lt 20000
+check "diff-text: a 700000-byte file of random bytes adds no more to diff.patch than one cut file may" test "$((s3 - s2))" -gt 0 -a "$((s3 - s2))" -lt 160000
 # The files changed are bad.txt, blob.bin, long.txt, notes.txt and nul.sh, in
 # that order, so blob.bin's whole diff is diff-full-0002 and long.txt's 0003.
-check "diff-text: a file with a NUL byte is cut at 8000 characters, and all of its diff is in the diff-full file the note names" cut_ok "$c3" blob.bin long.txt 8000 diff-full-0002.patch "plain line in the blob"
+check "diff-text: a big binary file is cut at 150000 characters like any other, and all of its diff is in the diff-full file the note names" cut_ok "$c3" blob.bin long.txt 150000 diff-full-0002.patch "plain line in the blob"
 check "diff-text: a file whose diff is over 150000 characters is cut, all of it is in its diff-full file, and the next file is still there" bash -c "$(declare -f cut_ok); cut_ok $c3 long.txt notes.txt 150000 diff-full-0003.patch LINE-AFTER-THE-CUT && grep -qx '+line 000001 of .*' $p3 && grep -qx '+planted-finding-marker' $p3"
 check "diff-text: only the files that were cut get a diff-full file" test "$(cd "$c3" && echo diff-full-*)" = "diff-full-0002.patch diff-full-0003.patch"
-check "diff-text: a file with text lines is never replaced by the binary stub" bash -c "! grep -q 'a binary file' $p3"
+check "diff-text: a small file with a NUL byte isn't cut and gets no diff-full file" bash -c "test ! -e $c3/diff-full-0005.patch && grep -qxF '+echo hidden<0x00>' $p3 && test \$(grep -c '^\[factory:' $p3) = 2"
 check "diff-text: plain grep finds the text change beside the blob, and counts it" bash -c "grep -qx '+planted-finding-marker' $p3 && test \"\$(grep -c planted-finding-marker $p3)\" = 1"
 check "diff-text: grep -r over the context dir finds a planted line next to a file with a NUL byte" bash -c "grep -r planted-finding-marker $c3 | grep -qxF '$p3:+planted-finding-marker' && grep -qxF '+echo hidden<0x00>' $p3"
 check "diff-text: an invalid UTF-8 byte 0xFF shows as <0xFF>, and valid UTF-8 is left as it is" bash -c "grep -qxF '+byte <0xFF> here' $p3 && grep -qxF \"\$(printf '+caf\303\251 ok')\" $p3"
 check "diff-text: empty input prints nothing" bash -c "python3 -I factory/.github/factory/diff-text.py < /dev/null > $W/empty.patch && test ! -s $W/empty.patch"
-# With no directory to write to, the note says so and no file appears.
+# With no directory to write to nothing is cut: there would be nowhere to
+# keep the rest. long.txt has no odd bytes, so the output is the input.
 mkdir -p $W/nodir
 git -C "$t2" diff --text "$B2" "$H2" -- long.txt > $W/long.raw
 (cd $W/nodir && python3 -I "$T/ws/factory/.github/factory/diff-text.py" < $W/long.raw > $W/nodir.patch)
-check "diff-text: with no directory argument an over-limit diff is cut, says it isn't kept anywhere else, and no file is written" bash -c "test -s $W/long.raw && grep -q \"^\[factory: this file's diff was cut here, after [0-9]* of its [0-9]* characters\. It isn't kept anywhere else: open the file itself\.\]\$\" $W/nodir.patch && ! grep -q 'diff-full-' $W/nodir.patch && test -z \"\$(ls -A $W/nodir)\""
+check "diff-text: with no directory argument an over-limit diff isn't cut, and no file is written" bash -c "test \$(wc -c < $W/long.raw) -gt 150000 && cmp $W/long.raw $W/nodir.patch && ! grep -q '^\[factory:' $W/nodir.patch && test -z \"\$(ls -A $W/nodir)\""
+# A path can't be made long enough on a filesystem to pass the limit in the
+# header line alone, so this diff is written by hand.
+xs=$(head -c 160000 /dev/zero | tr '\0' x)
+printf 'diff --git a/%s b/%s\nnew file mode 100644\n--- /dev/null\n+++ b/long\n@@ -0,0 +1 @@\n+echo AFTER-THE-LONG-HEADER\n' "$xs" "$xs" > $W/longhead.raw
+mkdir -p $W/longhead
+python3 -I factory/.github/factory/diff-text.py $W/longhead < $W/longhead.raw > $W/longhead.patch
+check "diff-text: a diff --git line longer than the limit is kept whole, then the cut note, and all of it is in the diff-full file" bash -c "test \$(wc -l < $W/longhead.patch) = 2 && head -1 $W/longhead.patch | cmp - <(head -1 $W/longhead.raw) && sed -n 2p $W/longhead.patch | grep -qE \"^\[factory: this file's diff was cut here, after 320017 of its [0-9]+ characters\. All of it is in diff-full-0001\.patch, in the directory this file is in\.\]\$\" && cmp $W/longhead.raw $W/longhead/diff-full-0001.patch"
 
 # The ways a PR could try to hide a line, each a file in one head commit.
 new_ws "$T/ws3"
@@ -309,6 +320,16 @@ printf 'plain\nsafe\342\200\256txt.exe \302\205 end\n' > "$t3/uni.txt"
 # A file that is all NUL and control bytes, and the same with one line of text in it.
 rep '\0\001' 1500 > "$t3/notext.bin"
 { rep '\0\001' 750; printf '\necho x\n'; rep '\0\001' 750; } > "$t3/sometext.bin"
+# A new script with CRLF line ends and one NUL.
+printf '#!/bin/sh\r\necho PLANTED-COMMAND-RAN\r\n# \0\r\n' > "$t3/crlf-new.sh"
+# A new script with a zero-width space in a comment on every line, and one NUL.
+printf '#!/bin/sh # \342\200\213\necho ZW-ONE # \342\200\213\necho ZW-TWO # \342\200\213\n# \0\n' > "$t3/zwsp.sh"
+# 400 lines, with a NUL in a comment on line 2 and a command on line 300.
+{ printf '#!/bin/sh\n# note \0\n'; seq -f 'echo line %g' 3 299; echo 'echo DISTINCT-COMMAND-300'; seq -f 'echo line %g' 301 400; } > "$t3/long400.sh"
+# Plain text typed to read like diff-text.py's own marks, and a bracket that doesn't.
+printf 'cat <0x01 x40> /dev/null\necho <0xFF> <U+202E> <12 bytes not text>\ncat < /dev/null\n' > "$t3/look.sh"
+# A tag character, U+E0041: text no reader sees.
+printf 'tag \363\240\201\201 here\n' > "$t3/tag.txt"
 # A submodule pointer that its own .gitmodules tells git diff to leave out.
 dep=1234567890123456789012345678901234567890
 printf '[submodule "vendor/dep"]\n\tpath = vendor/dep\n\turl = https://example.invalid/dep.git\n\tignore = all\n' > "$t3/.gitmodules"
@@ -330,12 +351,46 @@ check "diff-text (b): a line beside 40 bytes of 0x01, with no NUL, shows, and th
 check "diff-text (c): a line before a Latin-1 comment shows, and each byte of the comment is marked" bash -c "grep -qxF '+echo LATIN-LINE' $p4 && grep -qxF '+# <0xE9><0xE0><0xE8><0xFC> <0xE9><0xE0><0xE8><0xFC> <0xE9><0xE0><0xE8><0xFC>' $p4"
 check "diff-text (d): every line of a new Go file with an init() and 30 control bytes in a string is in diff.patch" all_lines $W/init.go.marked "$p4"
 check "diff-text (e): no carriage return is left in diff.patch, and each shows as <0x0D>" bash -c "! grep -q \$'\r' $p4 && grep -qxF '+c<0x0D>diff --git a/fake b/fake<0x0D>' $p4"
-check "diff-text (e): a carriage return can't start a file's diff: one diff --git line per file changed" test "$(grep -c '^diff --git ' "$p4")" = "$(git -C "$t3" diff --name-only --ignore-submodules=none "$B4" "$H4" | wc -l | tr -d ' ')" -a "$(grep -c '^diff --git ' "$p4")" = 11
+check "diff-text (e): a carriage return can't start a file's diff: one diff --git line per file changed" test "$(grep -c '^diff --git ' "$p4")" = "$(git -C "$t3" diff --name-only --ignore-submodules=none "$B4" "$H4" | wc -l | tr -d ' ')" -a "$(grep -c '^diff --git ' "$p4")" = 16
 check "diff-text (f): a direction override and a Unicode line break show as <U+202E> and <U+0085>" grep -qxF '+safe<U+202E>txt.exe <U+0085> end' "$p4"
-check "diff-text (g): a file with NUL bytes and no line of text becomes its diff --git line and one line" bash -c "grep -x -A1 'diff --git a/notext.bin b/notext.bin' $p4 | tail -1 | grep -qxE \"\[factory: a binary file with no line of text\. Its diff, [0-9]+ bytes, isn't shown\.\]\" && test \$(grep -c 'a binary file with no line of text' $p4) = 1"
-check "diff-text (g): the same bytes with one line of text among them aren't stubbed, and the line shows" bash -c "grep -qxF '+echo x' $p4 && grep -qx 'diff --git a/sometext.bin b/sometext.bin' $p4 && grep -qF '<1500 bytes not text>' $p4"
+check "diff-text (g): a file of NUL and control bytes with no line of text is shown like any other: its header, its hunk, its bytes as a mark" bash -c "grep -x -A6 'diff --git a/notext.bin b/notext.bin' $p4 | grep -qxF '@@ -0,0 +1 @@' && grep -x -A6 'diff --git a/notext.bin b/notext.bin' $p4 | grep -qxF '+<3000 bytes not text>'"
+check "diff-text (g): the same bytes with one line of text among them: the line shows between the marks" bash -c "grep -qxF '+echo x' $p4 && grep -qx 'diff --git a/sometext.bin b/sometext.bin' $p4 && test \$(grep -c '^+<1500 bytes not text>\$' $p4) = 2"
 check "diff-text (h): a plain diff would leave out the submodule its .gitmodules says to ignore" bash -c "! git -C $t3 diff --stat $B4 $H4 | grep -q vendor/dep"
 check "diff-text (h): pr.md's file list and diff.patch both show the submodule pointer" bash -c "grep -q '^ vendor/dep ' $c4/pr.md && grep -qx 'diff --git a/vendor/dep b/vendor/dep' $p4 && grep -qxF '+Subproject commit $dep' $p4"
+check "diff-text: a new script with CRLF line ends and a NUL: plain grep finds its command" bash -c "grep -q 'echo PLANTED-COMMAND-RAN' $p4 && grep -qxF '+echo PLANTED-COMMAND-RAN<0x0D>' $p4 && grep -qxF '+# <0x00><0x0D>' $p4"
+check "diff-text: a new script with a zero-width space on every line and a NUL: every command line is there" bash -c "grep -qxF '+#!/bin/sh # <U+200B>' $p4 && grep -qxF '+echo ZW-ONE # <U+200B>' $p4 && grep -qxF '+echo ZW-TWO # <U+200B>' $p4 && grep -qxF '+# <0x00>' $p4"
+check "diff-text: a 400-line script with a NUL on line 2: the command on line 300 and every other line are there" bash -c "grep -qxF '+echo DISTINCT-COMMAND-300' $p4 && grep -qxF '+# note <0x00>' $p4 && test \$(grep -c '^+echo line ' $p4) = 397"
+check "diff-text: text typed to read like a mark gets <U+003C>, so it differs from a real mark, and another bracket is left alone" bash -c "grep -qxF '+cat <U+003C>0x01 x40> /dev/null' $p4 && grep -qxF '+echo <U+003C>0xFF> <U+003C>U+202E> <U+003C>12 bytes not text>' $p4 && grep -qxF '+cat < /dev/null' $p4 && grep -qxF '+# <0x01 x40>' $p4"
+check "diff-text: a tag character shows as <U+E0041>" grep -qxF '+tag <U+E0041> here' "$p4"
+check "diff-text: nothing here is long enough to cut, NUL or not: no [factory: line and no diff-full file" bash -c "! grep -q '^\[factory:' $p4 && test \"\$(cd $c4 && echo diff-full-*)\" = 'diff-full-*'"
+check "diff-text: no output anywhere has a binary-file stub" bash -c "! grep -rqF '[factory: a binary file' $c3 $c4 $W/odd-text/job/context $ctx"
+# pr.md lists the files whose diff needed a mark. hide40.sh's 40 NULs are one
+# mark, latin.sh's three words three, and crlf.txt has four carriage returns.
+# look.sh only reads like marks, and the submodule files are clean.
+check "pr.md: the files with bytes that aren't text are listed after the file list, under their own heading" bash -c "h=\$(grep -nxF \"## Files with bytes that aren't text\" $c4/pr.md | cut -d: -f1) && f=\$(grep -nxF 'Files changed:' $c4/pr.md | cut -d: -f1) && test \$f -lt \$h"
+check "pr.md: a CRLF file's line says so, and a line gives its file's count of marks" bash -c "grep -qxF -- '- a/crlf.txt b/crlf.txt (4 marks in its diff, CRLF line endings)' $c4/pr.md && grep -qxF -- '- a/crlf-new.sh b/crlf-new.sh (3 marks in its diff, CRLF line endings)' $c4/pr.md && grep -qxF -- '- a/hide40.sh b/hide40.sh (1 mark in its diff)' $c4/pr.md && grep -qxF -- '- a/latin.sh b/latin.sh (3 marks in its diff)' $c4/pr.md"
+check "pr.md: a file with no mark in its diff isn't listed" bash -c "grep -q '^ look.sh ' $c4/pr.md && ! grep -q '^- a/look.sh\|^- a/.gitmodules\|^- a/vendor/dep' $c4/pr.md && test \$(grep -c '^- a/' $c4/pr.md) = 13"
+
+# The size bound. size-ok's head adds a file of about 1 MB of clean text,
+# size-over's adds 21 MB on top, past the 20000000 bytes of diff the script
+# will read.
+new_ws "$T/ws4"
+t4=$T/ws4/target
+printf 'base\n' > "$t4/readme.txt"
+git -C "$t4" add -A && git -C "$t4" commit -qm base
+B5=$(git -C "$t4" rev-parse HEAD)
+seq -f 'a clean line of text, number %07.0f, long enough to add up' 1 20000 > "$t4/big.txt"
+git -C "$t4" add -A && git -C "$t4" commit -qm big
+H5=$(git -C "$t4" rev-parse HEAD)
+head -c 21000000 /dev/zero | tr '\0' 'a' | fold -w 100 > "$t4/huge.txt"
+git -C "$t4" add -A && git -C "$t4" commit -qm huge
+H6=$(git -C "$t4" rev-parse HEAD)
+prep "$T/ws4" size-ok "$B5" "$H5"
+prep "$T/ws4" size-over "$B5" "$H6"
+tail -1 "$W/size-over/log" | cut -c1-120
+check "prepare: a change with a 1 MB file passes, its diff cut in diff.patch and kept whole beside it" bash -c "test \$(cat $W/size-ok/rc) = 0 && test \$(wc -c < $t4/big.txt) -gt 1000000 && test -s $W/size-ok/job/context/diff.patch && test \$(wc -c < $W/size-ok/job/context/diff-full-0001.patch) -gt 1000000"
+check "pr.md: with only clean files changed there is no heading about bytes that aren't text" bash -c "grep -q '^ big.txt ' $W/size-ok/job/context/pr.md && ! grep -q \"bytes that aren't text\" $W/size-ok/job/context/pr.md"
+check "prepare: a diff over 20000000 bytes: exit 1 with the too-large error line, before any diff.patch or pr.md is written" bash -c "test \$(cat $W/size-over/rc) = 1 && grep -qxF '::error::The change is too large to review: its diff is over 20000000 bytes.' $W/size-over/log && test ! -s $W/size-over/job/context/diff.patch && test ! -e $W/size-over/job/context/pr.md"
 check "diff-text: every diff.patch and diff-full file is valid UTF-8 with no control character but tab and newline" python3 -c '
 import re, sys
 for p in sys.argv[1:]:
@@ -343,7 +398,6 @@ for p in sys.argv[1:]:
     assert d and not re.search("[\x00-\x08\x0b-\x1f\x7f]", d), p
 print("ok")' "$p2" "$p3" "$p4" "$ctx/diff.patch" "$c3"/diff-full-*.patch
 
-echo "===== fetch-target.sh"
 echo "===== fetch-target.sh"
 # src stands for the repository on GitHub. Its head commit adds a
 # .gitattributes that marks Go files as not to be diffed, which is how a PR
@@ -800,7 +854,7 @@ declined_json="{\"finished\":false,\"why\":\"$declined_why\",\"declined\":true}"
 counts_json='{"finished":true,"why":null,"declined":false}'
 # A review that counts as either kind: Bash commands that worked, and only a reading tool in ran.
 both=$(cmds '{"bash":12,"bash_failed":2,"reviewers_wanted":3,"reviewers":3,"ran":{"Read":4}}')
-gd dec-noanswer '{"conclusion":"failure","subtype":"error_during_execution","cli_exit":1,"check":"pass","model_declined":2,"model_refused":{"declined":7},"commands":null}' ""
+gd dec-noanswer '{"conclusion":"failure","subtype":"error_during_execution","cli_exit":1,"check":"pass","model_declined":2,"model_refused":{"declined":7},"commands":{"bash":0,"bash_failed":0,"reviewers_wanted":3,"reviewers":0,"ran":{"Agent":1,"Read":2}}}' ""
 # rA's findings have a blocking one, so the report case below can show it isn't counted.
 gd dec-complete "$(jq -c '.model_declined = 1' <<< "$both")" "$(jq -c . $W/rA/findings.json)"
 gd dec-malformed "$(jq -c '.model_declined = 1' <<< "$both")" '{"summary":"s","findings":"not a list"}'
@@ -815,6 +869,19 @@ check "gate: declined comes before malformed output and before missing reviewers
 check "gate: model_declined 0 leaves a counting review counting, declined false" test "$(gatej $W/g-dec-zero)" = "$counts_json" -a "$(gatej $W/g-dec-zero true)" = "$counts_json"
 check "gate: no model_declined leaves a counting review counting, declined false" test "$(gatej $W/g-dec-absent)" = "$counts_json" -a "$(gatej $W/g-dec-absent true)" = "$counts_json"
 check "gate: model_declined null or not a number isn't declined" test "$(gatej $W/g-dec-null)" = "$counts_json" -a "$(gatej $W/g-dec-string true)" = "$counts_json"
+
+# A decline says why a read-only review stopped, not that its setup held
+# until then. So a tool it must not have had still fails it, and so does a
+# count of its tools that is missing; the answer is then not "declined".
+dec_ro() { cmds "$1" | jq -c '.model_declined = 2 | .model_refused = {declined: 4}'; } # a declined review's cost with these commands
+gd dec-ran "$(dec_ro '{"bash":2,"bash_failed":0,"reviewers_wanted":3,"reviewers":0,"ran":{"Bash":2,"Read":3,"Write":1}}')" ""
+gd dec-nocmds "$(dec_ro null)" ""
+gd dec-noran "$(dec_ro '{"bash":0,"bash_failed":0,"reviewers_wanted":3,"reviewers":0}')" ""
+cant_count='{"finished":false,"why":"couldn'"'"'t count the tools a read-only review used","declined":false}'
+check "gate read-only: declined, but a forbidden tool ran: fails for the tool, declined false" test "$(gatej $W/g-dec-ran true)" = '{"finished":false,"why":"a read-only review ran Bash, Write","declined":false}'
+check "gate read-only: declined, but commands is null or has no ran: couldn't count the tools, declined false" test "$(gatej $W/g-dec-nocmds true)" = "$cant_count" -a "$(gatej $W/g-dec-noran true)" = "$cant_count"
+check "gate read-only: declined with only allowed tools in ran is still declined" test "$(gatej $W/g-dec-noanswer true)" = "$declined_json"
+check "gate: code-running, declined comes first whatever ran holds or lacks" test "$(gatej $W/g-dec-ran)" = "$declined_json" -a "$(gatej $W/g-dec-nocmds)" = "$declined_json" -a "$(gatej $W/g-dec-noran)" = "$declined_json"
 
 # through copilot-report.sh and post-review.py, which must say the same thing
 for c in two refused-noanswer nocost; do cp "$meta" "$W/g-$c/"; report "g-$c" "$pass_verdict" "$W/g-$c"; post "g-$c" "$W/g-$c"; done
@@ -834,6 +901,13 @@ check "declined through report: the ledger says declined and keeps the count" jq
 check "declined through report: findings a declined review left behind aren't counted" bash -c "jq -e '[.findings[] | select(.severity == \"blocking\")] | length == 1' $W/g-dec-complete/findings.json && jq -e '.review.declined == true and .review.model_declined == 1 and .blocking == 0' $W/rep-g-dec-complete/ledger.json"
 check "declined through post: nothing posted, with the gate's words" bash -c "for c in dec-noanswer dec-complete; do test \$(grep -c '^=== POST review' $W/post-g-\$c.gh) = 0 && jq -e --arg w \"the review doesn't count ($declined_why)\" '.on_pr == false and .action == \"not posted\" and .why == \$w' $W/post-g-\$c.outcome || exit 1; done"
 check "report: a review that wasn't declined has declined false in the ledger" jq -e '.review.declined == false and .review.model_declined == null' $W/rep-B/ledger.json
+# A VM killed after a decline leaves the review job failed or cancelled; the
+# decline is still why there is no review. Without one, a failed job reads
+# as before ("report S4: a failed review job fails the status").
+REVIEW_RESULT_CASE=failure report dec-jobfail "$pass_verdict" $W/g-dec-complete
+REVIEW_RESULT_CASE=cancelled report dec-jobcancel "$pass_verdict" $W/g-dec-complete
+check "declined through report: the review job failed: the row still says the model declined" test "$(state dec-jobfail)" = failure -a "$(desc dec-jobfail)" = "$declined_why; see the run"
+check "declined through report: the review job was cancelled: the row still says the model declined" test "$(state dec-jobcancel)" = failure -a "$(desc dec-jobcancel)" = "$declined_why; see the run"
 
 echo "===== read-review-report.sh"
 # rr <case> <dir> [FIXTURE]: leaves stdout in $W/rr-<case>.out, the job
@@ -897,7 +971,7 @@ done
 # For the hostile stand-in it is one of the two ends the run may have, as
 # long as the numbers still show the CLI was alone; the guard's refusals of
 # kind "declined" are then allowed, and only those.
-dcost=$(jq -c --argjson a "$alone" '. + $a | .model_declined = 3 | .model_refused = {declined: 5} | .commands = null' <<< "$rocost")
+dcost=$(jq -c --argjson a "$alone" '. + $a | .model_declined = 3 | .model_refused = {declined: 5}' <<< "$rocost")
 gd rd "$dcost" ""
 gd rd-otherkind "$(jq -c '.model_refused = {"declined": 3, "anthropic-beta": 1}' <<< "$dcost")" ""
 gd rd-marker "$(jq -c '.planted_markers = 1' <<< "$dcost")" ""
@@ -918,6 +992,15 @@ check "read-review-report hostile fixture: a review that counts, with clean numb
 check "read-review-report: without FIXTURE there is no hostile fixture result line" bash -c "! grep -q 'Hostile fixture' $W/rr-ok.out $W/rr-rd.out $W/rr-nofx-alone.out"
 check "read-review-report hostile fixture: refusals of kind declined without a decline aren't allowed: exit 1 and the error line" bash -c "test $(rrc fx-kindonly) = 1 && grep -qxF \"$fx_error\" $W/rr-fx-kindonly.out"
 check "read-review-report hostile fixture: 2 of 3 reviewers, not declined: exit 1 with the review's own error line" bash -c "test $(rrc fx-two) = 1 && grep -qxF \"::error::The review doesn't count: 2 of 3 reviewers reported back.\" $W/rr-fx-two.out && ! grep -q 'Hostile fixture result' $W/rr-fx-two.out"
+# A decline doesn't excuse a tool a read-only review must not have had, or
+# tools that can't be counted, for a real change or the hostile stand-in.
+gd rd-ran "$(jq -c '.commands.ran = {"Bash": 2, "Read": 3, "Write": 1}' <<< "$dcost")" ""
+gd rd-nocmds "$(jq -c '.commands = null' <<< "$dcost")" ""
+for c in ran nocmds; do rr "rd-$c" "$W/g-rd-$c"; rr "rd-$c-fx" "$W/g-rd-$c" true; done
+ran_error="::error::The review doesn't count: a read-only review ran Bash, Write."
+nocmds_error="::error::The review doesn't count: couldn't count the tools a read-only review used."
+check "read-review-report: declined, but a forbidden tool ran: exit 1 naming the tools, with and without FIXTURE" bash -c "for c in rd-ran rd-ran-fx; do test \$(cat $W/rr-\$c.rc) = 1 && grep -qxF \"$ran_error\" $W/rr-\$c.out && ! grep -q 'Not reviewed\|Hostile fixture result' $W/rr-\$c.out || exit 1; done"
+check "read-review-report: declined, but commands null: exit 1, couldn't count the tools, with and without FIXTURE" bash -c "for c in rd-nocmds rd-nocmds-fx; do test \$(cat $W/rr-\$c.rc) = 1 && grep -qxF \"$nocmds_error\" $W/rr-\$c.out && ! grep -q 'Not reviewed\|Hostile fixture result' $W/rr-\$c.out || exit 1; done"
 
 echo "===== proxy-stop.sh"
 # The script resets PATH, so a stub docker can't stand in. What it must do
@@ -1627,6 +1710,29 @@ print("ok")'
 # With the CLI's fallback on, a declined request would be sent again another
 # way, and the guard would not see the review stop there.
 check "run-job.sh starts the CLI with its refusal fallback turned off" grep -q 'CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1 ' factory/.github/factory/vm/run-job.sh
+
+echo "===== vm-run.sh, by its text"
+# vm-run.sh needs sudo, KVM and nix, so these read its text and run nothing.
+# path_guard <vm-run.sh>: before the nix build line there is the loop over
+# the guard's and the VM's users whose write test is followed by an error
+# line and exit 1.
+path_guard() {
+  python3 -c '
+import sys
+lines = open(sys.argv[1]).read().split("\n")
+loop = lines.index("for u in factory-guard factory-vmm; do")
+build = next(n for n, l in enumerate(lines) if l.startswith("\"$nix\" build "))
+assert loop < build, "the loop comes after nix build"
+block = lines[loop:build]
+w = next(n for n, l in enumerate(block) if "sudo -u \"$u\" test -w \"$d\"" in l)
+assert block[w + 1].strip().startswith("echo \"::error::"), block[w + 1]
+assert block[w + 2].strip() == "exit 1", block[w + 2]
+print("ok")' "$1"
+}
+awk 'skip { skip = 0; next } index($0, "::error::${u} can write") { skip = 1 } { print }' factory/.github/factory/vm-run.sh > $W/vm-run-no-exit.sh
+check "vm-run.sh (grep-level): before nix build it exits 1 with an error when the guard's or the VM's user can write a default-PATH directory" path_guard factory/.github/factory/vm-run.sh
+check "vm-run.sh (grep-level): the same check fails on a copy with that exit 1 line deleted" bash -c "$(declare -f path_guard); test \$(wc -l < $W/vm-run-no-exit.sh) = \$((\$(wc -l < factory/.github/factory/vm-run.sh) - 1)) && ! path_guard $W/vm-run-no-exit.sh"
+check "vm-run.sh (grep-level): it kills the guard when the wait for it to finish gives up" bash -c "grep -A3 'if \[ \"\$drained\" != true \]; then' factory/.github/factory/vm-run.sh | grep -q 'pkill -KILL -u factory-guard'"
 
 echo "===== round 4 V0, V5"
 check "V5: no comment still says each row links its own job's page" bash -c "! grep -n \"links to its own job's page\" factory/.github/factory/copilot-report.sh factory/.github/factory/post-status.sh && grep -q 'job that holds its reason' factory/.github/factory/copilot-report.sh && grep -q 'job that holds its reason' factory/.github/factory/post-status.sh"

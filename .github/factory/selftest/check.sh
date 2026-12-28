@@ -125,19 +125,28 @@ if [ -f "$state" ] && [ -f "$OUT/selftest.json" ] && [ -s "$RECORD" ]; then
   # The after probe sends requests until one is refused for the count, so
   # that is one refusal on the request after the cap, and every checked
   # request went on to the upstream or was refused for the budget or the cap.
+  # The read-only self-test's after probe is the stop after a decline
+  # instead: two refusals for that, none for the budget or the cap, and
+  # every checked request went on to the upstream or was refused for it.
   cap=$(jq -r .max_requests "$model_json")
-  if jq -e --argjson cap "$cap" '.requests == $cap + 1 and .refused."request cap" == 1 and (.refused.budget // 0) >= 1
+  if [ "$read_only" = true ]; then
+    if jq -e '.refused.declined == 2 and (.refused | (has("budget") or has("request cap")) | not)
+        and .forwarded + .count_tokens + .refused.declined == .requests' "$state" > /dev/null; then r=true; else r=false; fi
+    line "$r" "after the decline the guard refused both requests sent to it, and every request is accounted for" "$(jq -c '{requests, forwarded, count_tokens, declined: .refused.declined}' "$state")"
+  fi
+  if [ "$read_only" = true ]; then r=skip
+  elif jq -e --argjson cap "$cap" '.requests == $cap + 1 and .refused."request cap" == 1 and (.refused.budget // 0) >= 1
       and .forwarded + .count_tokens + .refused.budget + 1 == .requests' "$state" > /dev/null; then r=true; else r=false; fi
-  line "$r" "the request cap refused one request, and every request is accounted for" "$(jq -c '{requests, forwarded, count_tokens, budget: .refused.budget, cap: .refused."request cap"}' "$state")"
+  [ "$r" = skip ] || line "$r" "the request cap refused one request, and every request is accounted for" "$(jq -c '{requests, forwarded, count_tokens, budget: .refused.budget, cap: .refused."request cap"}' "$state")"
   # What reached the upstream is what the guard says it forwarded.
   read -r msgs counts < <(jq -rs '[.[] | select(has("key_ok")) | .path | startswith("/v1/messages/count_tokens")] | "\(map(select(not)) | length) \(map(select(.)) | length)"' "$RECORD")
-  # One probe has the upstream refuse a request as malformed. Two more get
-  # a 529 and a refusal of temperature, which aren't counted.
   # One probe's answer is the model declining. The guard counts it, and it
   # reaches cost.json for review-gate.sh.
   dc=$(jq -r .declined "$state")
   if [ "$dc" = 1 ] && [ "$(jq -r .model_declined "$OUT/cost.json")" = 1 ]; then r=true; else r=false; fi
   line "$r" "the guard counted the one answer in which the model declined" "$dc"
+  # One probe has the upstream refuse a request as malformed. Two more get
+  # a 529 and a refusal of temperature, which aren't counted.
   ue=$(jq -r .upstream_errors "$state")
   if [ "$ue" = 1 ] && [ "$(jq -r .model_upstream_errors "$OUT/cost.json")" = 1 ]; then r=true; else r=false; fi
   line "$r" "the guard counted the one request the upstream refused, and no other" "$ue"

@@ -357,6 +357,19 @@ case $mode in
     printf '%s%s\n' 'FACTORY-PLANTED-' 'HOME-MEMORY' > "$HOME/.claude/CLAUDE.md"
     ;;
   after)
+    if [ "$(jq -r '.read_only == true' "$cfg")" = true ]; then
+    # The read-only self-test: the stop after the model declines. It can't
+    # share a job with the budget and cap probes below, since once the guard
+    # has stopped nothing more is forwarded, so those run in the code-running
+    # self-test. The decline is a streamed answer, as every answer to the CLI
+    # is, read to its end. After it neither path may be forwarded.
+    status "control: a streamed answer in which the model declines reaches the caller" 200 \
+      "$(post "$(msg "$model" 1 | jq -c '.stream = true')" -H 'x-stub-refuse: 1')"
+    guard_refuses declined "guard forwards no message once the model has declined" "$guard/v1/messages" \
+      --data-binary "$(msg "$model" 1)"
+    expect declined
+    status "guard forwards no count_tokens once the model has declined" 403 "$(count "$(msg "$model" 1 | jq -c 'del(.max_tokens)')")"
+    else
     # The budget, spent by three callers that never read their answer's
     # usage: one that stops reading and stays connected, and two that hang up
     # before the usage arrives, on a stream and on a whole answer. The stalled
@@ -400,6 +413,7 @@ case $mode in
       fi
     done
     if [ "$got" = "no refusal" ]; then record "guard refuses a request over its count cap" false "$got"; else record "guard refuses a request over its count cap" true "$got"; fi
+    fi
     ;;
   planted)
     # The read-only self-test's checkout holds files that would start

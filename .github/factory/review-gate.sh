@@ -14,6 +14,8 @@
 # stopped the review there. That is a result of its own, not a fault of the
 # run, so it comes first and has its own words. Whatever the run left behind
 # after it (a partial answer, refusals from the stopped guard) doesn't count.
+# One thing still comes before it: a read-only review in which a forbidden
+# tool ran, or whose tools can't be counted, is that, declined or not.
 #
 # Otherwise the answer comes from a run that read PR text, and for a
 # code-running review ran PR code, so a review counts only when all of this
@@ -54,7 +56,17 @@ jq -cn --argjson c "$cost" --arg shape "$shape" --argjson read_only "${READ_ONLY
   [$c.model_refused // {} | objects | to_entries[] | select((.value | numbers) > 0)] as $r
   | $c.commands as $k
   | (($c.model_declined | num) > 0) as $declined
-  | (if $declined then "not reviewed: the model declined to read this change (content flagged)"
+  # A read-only review that used a tool it must not have fails for that,
+  # decline or no decline, and so does a declined one whose tools can'"'"'t be
+  # counted: the decline says why the review stopped, not that the read-only
+  # setup held until then.
+  | (if $read_only and ($k.ran? | type) == "object" then
+       [$k.ran | to_entries[] | select(.key | IN("Read", "Glob", "Grep", "Agent", "Task", "StructuredOutput") | not)
+         | select(.value != 0) | .key]
+     else [] end) as $forbidden
+  | (if ($forbidden | length) > 0 then "a read-only review ran \($forbidden | join(", "))"
+     elif $declined and $read_only and ($k.ran? | type) != "object" then "couldn'"'"'t count the tools a read-only review used"
+     elif $declined then "not reviewed: the model declined to read this change (content flagged)"
      elif $shape == "malformed" then "the review'"'"'s output was malformed"
      elif ($r | length) > 0 then "the model guard refused \($r | map(.value) | add) request(s): \($r | map(.key) | join(", "))"
      elif $shape == "missing" then
@@ -74,4 +86,5 @@ jq -cn --argjson c "$cost" --arg shape "$shape" --argjson read_only "${READ_ONLY
        end
      elif ($k.bash | num) > ($k.bash_failed | num) then ""
      else "no Bash command worked in the VM" end) as $why
-  | {finished: ($why == ""), why: (if $why == "" then null else $why end), declined: $declined}'
+  | {finished: ($why == ""), why: (if $why == "" then null else $why end),
+     declined: ($why == "not reviewed: the model declined to read this change (content flagged)")}'

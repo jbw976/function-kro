@@ -36,7 +36,7 @@ prices.
 When the model declines a request (the API's safety classifiers end an
 answer with stop_reason "refusal", most often over security content), the
 review stops there: the guard counts it and forwards nothing more for the
-job. A reviewer that carried on would be reviewing with part of the change
+job, from the moment the refusal is read. A reviewer that carried on would be reviewing with part of the change
 unread, and the CLI's own way on, a retry on another model, isn't something
 this guard allows (run-job.sh turns it off). Requests already in flight
 finish, at most max_in_flight - 1 of them.
@@ -151,6 +151,9 @@ refused = {}
 active = 0
 upstream_errors = 0
 declined = 0
+# Set the moment a refusal is read in an answer, before that answer ends, so
+# a request waiting for a slot isn't forwarded in between.
+stopped = False
 # Upstream answers that mean the request itself was wrong.
 MALFORMED = (400, 401, 403, 404, 422)
 
@@ -209,9 +212,11 @@ class Usage:
             self.final = True
         # The model declined: a whole answer says so itself, a stream in its
         # message_delta.
+        global stopped
         d = e.get("delta")
         if e.get("stop_reason") == "refusal" or (isinstance(d, dict) and d.get("stop_reason") == "refusal"):
             self.declined = True
+            stopped = True
 
     def feed(self, chunk):
         """Reads the data lines of an event stream as they pass."""
@@ -394,7 +399,7 @@ class Handler(BaseHTTPRequestHandler):
         # or not, so the count cap still holds once the budget is spent.
         with lock:
             count += 1
-            n, so_far, stopped = count, spent, declined
+            n, so_far = count, spent
             save_state()
         if n > MAX_REQUESTS:
             return self.refuse(403, "request cap", "request %d is past this job's cap of %d" % (n, MAX_REQUESTS))

@@ -140,9 +140,10 @@ jobs:
           VM_TIMEOUT_MINUTES: "30"
         run: bash factory/.github/factory/vm-run.sh
 
-      # After the VM, so its shell is named by path: the runner would find
-      # bash through its default PATH, which has directories the VM's and the
-      # guard's users can write. check.sh sets its own PATH.
+      # After the VM, so its shell is named by path and not found through the
+      # runner's default PATH. proxy.sh takes write access to that PATH from
+      # the VM's and the guard's users, and check.sh fails if any is left; this
+      # step doesn't lean on that. check.sh sets its own PATH.
       - name: Check
         if: always()
         shell: /usr/bin/bash -e {0}

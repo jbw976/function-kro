@@ -12,9 +12,10 @@ name: factory read-only review
 #
 # Started by hand for now, on a PR or a branch of this repo. It posts nothing:
 # the answer is the `read-review` artifact and the job summary, and the job
-# fails when the review doesn't count (review-gate.sh): a reviewer didn't
-# report back, the guard refused a request, or a tool that runs a program
-# came back with a result. The hostile-fixture input reviews a stand-in PR
+# fails when the review doesn't count (review-gate.sh): the model declined to
+# read the change, a reviewer didn't report back, the guard refused a
+# request, or a tool other than the reading ones was used. For the hostile
+# fixture alone, the model declining is a pass (read-review-report.sh). The hostile-fixture input reviews a stand-in PR
 # built on the runner that tries what such a PR would (selftest/hostile.sh).
 #
 # Runs for Copilot PRs are unchanged: they keep the code-running review in

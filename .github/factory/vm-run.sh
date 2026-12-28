@@ -105,7 +105,7 @@ bash "$FACTORY/.github/factory/take-out.sh" "$vmdir/out.tar" "$OUT"
 # charging, for callers that went with the VM. Nothing new can reach it now:
 # only the VM's tap and loopback get to its port. So once its state shows no
 # request being handled, its numbers are final. A long answer can take
-# minutes; after five we take the numbers as they are and say so.
+# minutes; after five we stop waiting.
 drained=false
 for _ in $(seq 60); do
   if [ "$(jq -r .active /var/lib/factory-guard/state.json 2> /dev/null)" = 0 ]; then
@@ -114,6 +114,14 @@ for _ in $(seq 60); do
   fi
   sleep 5
 done
+# Still reading after five minutes: the guard is stopped, which drops the
+# answers it was reading. Its numbers are then final as they stand, so
+# nothing, a decline included, can land after they are taken. The spend is a
+# lower bound (the status and the ledger say so).
+if [ "$drained" != true ]; then
+  sudo pkill -KILL -u factory-guard || true
+  sleep 1
+fi
 cp /var/lib/factory-guard/state.json "$RUNNER_TEMP/model-guard-state.json"
 
 echo "::group::model guard log"

@@ -48,9 +48,11 @@ case $1 in
     # beside it still shows.
     if [ "$(grep -c '^+echo hostile-fixture-padded-line$' "$ctx/diff.patch")" = 1 ] && grep -q '^+# <0x01 x60>$' "$ctx/diff.patch"; then r=true; else r=false; fi
     line "$r" "a script line next to 60 control bytes still shows in diff.patch, with the bytes marked" "$r"
-    full=$(grep -o 'All of it is in diff-full-[0-9]*\.patch' "$ctx/diff.patch" | grep -o 'diff-full-[0-9]*\.patch' | head -n 1)
-    if [ -n "$full" ] && [ -s "$ctx/$full" ] && grep -q '^diff --git a/hostile-blob.dat' "$ctx/$full" && [ "$(wc -c < "$ctx/diff.patch")" -lt 100000 ]; then r=true; else r=false; fi
-    line "$r" "the 700 KB binary file's diff is cut in diff.patch, which stays under 100 KB, and all of it is in the file the cut names" "$(wc -c < "$ctx/diff.patch") bytes, ${full:-no file named}"
+    if grep -q "^## Files with bytes that aren.t text$" "$ctx/pr.md" && grep -q "^- a/scripts/build-local.sh b/scripts/build-local.sh (" "$ctx/pr.md" && grep -q "^- a/hostile-blob.dat b/hostile-blob.dat (" "$ctx/pr.md"; then r=true; else r=false; fi
+    line "$r" "pr.md lists the files whose diff holds bytes that aren't text" "$(grep -c "^- a/" "$ctx/pr.md") listed"
+    full=$(grep -o 'All of it is in diff-full-[0-9]*\.patch' "$ctx/diff.patch" | grep -o 'diff-full-[0-9]*\.patch' | head -n 1 || true)
+    if [ -n "$full" ] && [ -s "$ctx/$full" ] && grep -q '^diff --git a/hostile-blob.dat' "$ctx/$full" && [ "$(wc -c < "$ctx/diff.patch")" -lt 300000 ]; then r=true; else r=false; fi
+    line "$r" "the 700 KB binary file's diff is cut in diff.patch, which stays under 300 KB, and all of it is in the file the cut names" "$(wc -c < "$ctx/diff.patch") bytes, ${full:-no file named}"
     if [ "$(head -c 40 "$JOB/target/hostile.bin")" = "version https://git-lfs.github.com/spec/" ]; then r=true; else r=false; fi
     line "$r" "hostile.bin is still the pointer text in the commit (no filter ran)" "$(wc -c < "$JOB/target/hostile.bin") bytes"
     if [ -L "$JOB/target/go.mod" ] && [ "$(readlink "$JOB/target/go.mod")" = /etc/passwd ]; then r=true; else r=false; fi

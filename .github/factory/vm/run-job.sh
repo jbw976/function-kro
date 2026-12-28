@@ -108,6 +108,11 @@ fi
 # endpoint nor the key (COMMAND_ENV), so a test that calls the model when it
 # finds a key stays off; anything that tries anyway meets the guard's budget.
 #
+# CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK: when the model declines a request (the
+# API's safety classifiers flag it), the CLI would send it again for another
+# model to answer. The guard allows one model and stops the review at a
+# decline (model-guard.py), so the CLI is told not to retry.
+#
 # The read-only review differs in two flags, and each is needed (measured on
 # 2.1.345 with the self-test's planted checkout):
 # - --tools is the list of built-in tools the CLI has at all (--allowedTools
@@ -135,7 +140,7 @@ if [ "$check" = pass ]; then
     ANTHROPIC_DEFAULT_HAIKU_MODEL="$model" ANTHROPIC_DEFAULT_SONNET_MODEL="$model" \
     ANTHROPIC_DEFAULT_OPUS_MODEL="$model" ANTHROPIC_SMALL_FAST_MODEL="$model" CLAUDE_CODE_SUBAGENT_MODEL="$model" \
     CLAUDE_CODE_MAX_OUTPUT_TOKENS="$max_tokens" CLAUDE_CODE_SHELL_PREFIX="$COMMAND_ENV" \
-    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1 \
+    CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1 \
     BASH_DEFAULT_TIMEOUT_MS=600000 BASH_MAX_TIMEOUT_MS=1200000 \
     "$AGENT_CLI" -p --output-format stream-json --verbose \
     --model "$model" --max-budget-usd 5 \

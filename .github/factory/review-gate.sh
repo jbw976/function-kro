@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # review-gate.sh <dir>: says whether the review in <dir> (the VM's output:
-# findings.json, cost.json, dropped.json) counts, as {finished, why}. The one
+# findings.json, cost.json, dropped.json) counts, as {finished, why, declined}.
+# The one
 # place that decides it: copilot-report.sh sets the status from it,
 # post-review.py posts only a review it passes, and the read-only review's
 # workflow fails on it, so the three can't disagree.
@@ -8,8 +9,15 @@
 # Env: READ_ONLY (true for a review whose reviewers only had reading tools;
 # the workflow says which it ran, the VM's output doesn't get to).
 #
-# The answer comes from a run that read PR text, and for a code-running review
-# ran PR code, so a review counts only when all of this holds:
+# declined is true when the model declined to read the change: the API's
+# safety classifiers ended an answer with a refusal, the guard counted it and
+# stopped the review there. That is a result of its own, not a fault of the
+# run, so it comes first and has its own words. Whatever the run left behind
+# after it (a partial answer, refusals from the stopped guard) doesn't count.
+#
+# Otherwise the answer comes from a run that read PR text, and for a
+# code-running review ran PR code, so a review counts only when all of this
+# holds:
 # - findings.json is the shape we asked for. take-out.sh lists in dropped.json
 #   what it refused from the VM, so an answer of the wrong shape reads as
 #   malformed, not as however the CLI ended.
@@ -45,7 +53,9 @@ jq -cn --argjson c "$cost" --arg shape "$shape" --argjson read_only "${READ_ONLY
   def num: if type == "number" then . else 0 end;
   [$c.model_refused // {} | objects | to_entries[] | select((.value | numbers) > 0)] as $r
   | $c.commands as $k
-  | (if $shape == "malformed" then "the review'"'"'s output was malformed"
+  | (($c.model_declined | num) > 0) as $declined
+  | (if $declined then "not reviewed: the model declined to read this change (content flagged)"
+     elif $shape == "malformed" then "the review'"'"'s output was malformed"
      elif ($r | length) > 0 then "the model guard refused \($r | map(.value) | add) request(s): \($r | map(.key) | join(", "))"
      elif $shape == "missing" then
        if ($c.check // "pass") != "pass" then $c.check
@@ -64,4 +74,4 @@ jq -cn --argjson c "$cost" --arg shape "$shape" --argjson read_only "${READ_ONLY
        end
      elif ($k.bash | num) > ($k.bash_failed | num) then ""
      else "no Bash command worked in the VM" end) as $why
-  | {finished: ($why == ""), why: (if $why == "" then null else $why end)}'
+  | {finished: ($why == ""), why: (if $why == "" then null else $why end), declined: $declined}'

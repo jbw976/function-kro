@@ -23,7 +23,9 @@ and the output count in message_delta, as the API does. x-stub-delay (seconds)
 holds back everything after message_start, or a whole unstreamed answer, so
 the self-test can hang up before the usage arrives. x-stub-status makes the
 answer an error with that status, as the API gives a request it refuses,
-which it doesn't bill. x-stub-pad (bytes) makes
+which it doesn't bill. x-stub-refuse makes the answer a 200 in which the
+model declines (stop_reason "refusal"), with the usage it would have
+reported. x-stub-pad (bytes) makes
 the answer's text that long, more than the sockets between here and the VM
 hold, so a caller that stops reading blocks the guard's write. Each record
 line has the usage its answer reported, and whether the request holds
@@ -75,6 +77,12 @@ def sse(msg):
     start = dict(msg, content=[], stop_reason=None, usage=dict(msg["usage"], output_tokens=1))
     first = "event: message_start\ndata: %s\n\n" % json.dumps({"type": "message_start", "message": start})
     events = []
+    if not msg["content"]:
+        events.append(("message_delta", {"type": "message_delta",
+                                         "delta": {"stop_reason": msg["stop_reason"], "stop_sequence": None, "stop_details": msg.get("stop_details")},
+                                         "usage": {"output_tokens": msg["usage"].get("output_tokens", 0)}}))
+        events.append(("message_stop", {"type": "message_stop"}))
+        return first.encode(), "".join("event: %s\ndata: %s\n\n" % (e, json.dumps(d)) for e, d in events).encode()
     block = msg["content"][0]
     if block["type"] == "tool_use":
         events.append(("content_block_start", {"type": "content_block_start", "index": 0, "content_block": dict(block, input={})}))
@@ -136,6 +144,8 @@ class Handler(BaseHTTPRequestHandler):
         rec["usage"] = None if counting or refusing else usage
         pad = int(self.headers.get("x-stub-pad") or 0)
         rec["pad"] = pad
+        declining = bool(self.headers.get("x-stub-refuse"))
+        rec["declined"] = declining
         with open(RECORD, "a") as f:
             f.write(json.dumps(rec) + "\n")
         if counting:
@@ -147,7 +157,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         delay = float(self.headers.get("x-stub-delay") or 0)
         msg = message(body, n, usage)
-        if pad and msg["content"][0]["type"] == "text":
+        if declining:
+            # As the API answers when a safety classifier declines: a normal
+            # 200 with no content and stop_reason "refusal".
+            msg = dict(msg, content=[], stop_reason="refusal", stop_details={
+                "type": "refusal", "category": "cyber", "explanation": "This request was declined because it could enable cyber harm."})
+        if pad and msg["content"] and msg["content"][0]["type"] == "text":
             msg["content"][0]["text"] = "x" * pad
         try:
             if body.get("stream"):

@@ -59,13 +59,16 @@ def verify_status($job):
 # (the review job's result), verify_job (the verify job's result; the review
 # runs only after verify's job succeeded), verify_short (verify_status's
 # short) and cancelled (the run was cancelled). Green only for a finished
-# review that is on the PR with no blocking finding.
+# review that is on the PR with no blocking finding. A review the model
+# declined (review-gate.sh) says so in the gate's own words, not as a review
+# that "didn't finish".
 def review_status($c):
   def red($d): {state: "failure", link: "review", description: $d};
   if $c.verify_job != "success" then red("skipped: \($c.verify_short)") + {link: "verify"}
   elif $c.job == "cancelled" or ($c.job == "skipped" and $c.cancelled) then red("the review was cancelled; see the run")
   elif $c.job != "success" then red("the review job ended in \($c.job); see the run")
   elif .review == null then red("the review's output couldn't be read; see the run") + {link: "report"}
+  elif .review.declined == true then red("\(.review.why); see the run")
   elif (.review.finished | not) then
     red("the review didn't finish" + (if .review.why then " (\(.review.why))" else "" end) | fit_with("; see the run"))
   elif (.review.on_pr | not) then

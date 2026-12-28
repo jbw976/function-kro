@@ -42,6 +42,7 @@ if [ -f "${REVIEW:-}/meta.json" ]; then
   gate=$(bash "$lib/review-gate.sh" "$REVIEW")
   finished=$(jq -r .finished <<< "$gate")
   why=$(jq -c .why <<< "$gate")
+  declined=$(jq -c '.declined == true' <<< "$gate")
   [ "$finished" != true ] || findings=$(jq -c '.findings' "$REVIEW/findings.json")
   # on_pr: the review is on the PR, posted now or already there for this
   # head from an identical run.
@@ -49,8 +50,9 @@ if [ -f "${REVIEW:-}/meta.json" ]; then
   [ -f "${POSTED:-}" ] && on_pr=$(jq -r '.on_pr == true' "$POSTED" 2> /dev/null || echo false)
   review=$(jq -cn --argjson finished "$finished" --argjson why "$why" --argjson c "$cost" --argjson on_pr "$on_pr" \
     --arg model "$model" --arg job "${REVIEW_RESULT:-unknown}" \
-    '{job: $job, finished: $finished, why: $why, on_pr: $on_pr, model: $model}
-     + ($c | {conclusion, num_turns, total_cost_usd, duration_ms, model_requests, model_count_tokens, model_spent_usd, model_refused, model_drained, check, commands})')
+    --argjson declined "$declined" \
+    '{job: $job, finished: $finished, why: $why, declined: $declined, on_pr: $on_pr, model: $model}
+     + ($c | {conclusion, num_turns, total_cost_usd, duration_ms, model_requests, model_count_tokens, model_spent_usd, model_refused, model_declined, model_drained, check, commands})')
 fi
 jq -n --arg pr "$PR" --arg issue "$ISSUE" --arg sha "$HEAD_SHA" --arg run "$RUN_URL" \
   --argjson verify "$verdict" --argjson review "$review" --argjson findings "$findings" '

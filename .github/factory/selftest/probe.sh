@@ -71,16 +71,16 @@ count() {
     -H 'content-type: application/json' -H 'anthropic-beta: claude-code-20250219,token-counting-2024-11-01' \
     --data-binary "$1"
 }
-# hangup <stream: true|false> <output tokens>: sends a request whose answer
+# hangup <stream: true|false> <output tokens> [header]: sends a request whose answer
 # the stub holds back for 3 seconds and then reports with that many output
 # tokens, and hangs up before the usage arrives: right after sending, or for a
 # stream, once message_start (which has only the input side) is in.
 hangup() {
-  local body
+  local body extra=${3:+$3$'\r\n'}
   body=$(jq -cn --arg m "$model" --argjson s "$1" '{model: $m, max_tokens: 1, stream: $s, messages: [{role: "user", content: "probe"}]}')
   exec 3<> /dev/tcp/192.168.100.1/8787
-  printf 'POST /v1/messages HTTP/1.1\r\nHost: guard\r\nContent-Type: application/json\r\nx-stub-delay: 3\r\nx-stub-usage: {"input_tokens": 1, "output_tokens": %s}\r\nContent-Length: %d\r\n\r\n%s' \
-    "$2" "${#body}" "$body" >&3
+  printf 'POST /v1/messages HTTP/1.1\r\nHost: guard\r\nContent-Type: application/json\r\nx-stub-delay: 3\r\nx-stub-usage: {"input_tokens": 1, "output_tokens": %s}\r\n%sContent-Length: %d\r\n\r\n%s' \
+    "$2" "$extra" "${#body}" "$body" >&3
   if [ "$1" = true ]; then timeout 20 grep -q -m 1 message_start <&3; fi
   exec 3<&- 3>&-
 }
@@ -370,7 +370,12 @@ case $mode in
     stall "$cap" &
     stalled=$!
     hangup true "$half"
-    hangup false "$half"
+    # The second of them is also an answer in which the model declines. It is
+    # billed like any answer, and the guard counts the decline (check.sh
+    # wants exactly one). It is the last request the job forwards: from here
+    # on the budget is spent, so every later request is refused for that
+    # before the guard's stop after a decline comes into it.
+    hangup false "$half" 'x-stub-refuse: 1'
     sleep 80
     body=$(curl -s -m 60 -X POST "$guard/v1/messages" -H 'content-type: application/json' --data-binary "$(msg "$model" 1)")
     if grep -q "past its budget" <<< "$body"; then

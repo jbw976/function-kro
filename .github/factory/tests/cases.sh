@@ -408,7 +408,7 @@ report D "$pass_verdict" $W/rD
 VERIFY_RESULT_CASE=failure report E "$fail_verdict" $W/no-review
 for c in A B C D E; do echo "  $c: $(state $c) / $(desc $c)"; done
 check "report A: a blocking finding fails" test "$(state A)" = failure -a "$(desc A)" = "1 blocking finding, see the review"
-check "report A: ledger has cost, turns, model requests, tool check, command counts" jq -e '.review == {job: "success", finished: true, why: null, on_pr: true, model: "claude-opus-5-5", conclusion: "success", num_turns: 17, total_cost_usd: 1.23, duration_ms: 240000, model_requests: 31, model_count_tokens: null, model_spent_usd: 1.25, model_refused: null, model_drained: null, check: "pass", commands: {bash: 12, bash_failed: 2, go_test: 4, go_test_failed: 1, go_test_ok: 3, reviewers_wanted: 3, reviewers: 3}} and .blocking == 1' $W/rep-A/ledger.json
+check "report A: ledger has cost, turns, model requests, tool check, command counts" jq -e '.review == {job: "success", finished: true, why: null, declined: false, on_pr: true, model: "claude-opus-5-5", conclusion: "success", num_turns: 17, total_cost_usd: 1.23, duration_ms: 240000, model_requests: 31, model_count_tokens: null, model_spent_usd: 1.25, model_refused: null, model_declined: null, model_drained: null, check: "pass", commands: {bash: 12, bash_failed: 2, go_test: 4, go_test_failed: 1, go_test_ok: 3, reviewers_wanted: 3, reviewers: 3}} and .blocking == 1' $W/rep-A/ledger.json
 check "report A: check run lists findings and cost" bash -c "jq -r .output.summary $W/rep-A/check-run.json | grep -q 'blocking \`fn_test.go:11\`: Would this pass' && jq -r .output.summary $W/rep-A/check-run.json | grep -q 'cost \\\$1.23, model requests 31 (guard counted \\\$1.25), tool check: pass'"
 check "report B: no findings passes" test "$(state B)" = success -a "$(desc B)" = "no blocking findings, see the review"
 check "report C/X8: no findings.json is unfinished and fails, with the CLI's end" test "$(state C)" = failure -a "$(desc C)" = "the review didn't finish (the CLI ended with error_max_budget_usd, exit unknown); see the run"
@@ -760,7 +760,7 @@ check "gate read-only: a tool that runs or writes returned a result: names them 
 check "gate read-only: Edit and NotebookEdit count as writing" test "$(gate $W/g-ro-edit true)" = "false / a read-only review ran Edit, NotebookEdit"
 check "gate read-only: only reading tools ran: counts, with no Bash command at all" test "$(gate $W/g-ro-clean true)" = "true / null"
 check "gate: the same review with no Bash command doesn't count as code-running" test "$(gate $W/g-ro-clean)" = "false / no Bash command worked in the VM"
-check "gate: READ_ONLY unset is code-running" test "$(env -u READ_ONLY bash factory/.github/factory/review-gate.sh $W/g-ro-clean)" = '{"finished":false,"why":"no Bash command worked in the VM"}'
+check "gate: READ_ONLY unset is code-running" test "$(env -u READ_ONLY bash factory/.github/factory/review-gate.sh $W/g-ro-clean)" = '{"finished":false,"why":"no Bash command worked in the VM","declined":false}'
 
 # A read-only review may show results only for the reading tools, the
 # subagent calls and the answer. Any other name with a count fails, whatever
@@ -787,7 +787,34 @@ check "gate read-only: a forbidden name with a count of 0 passes" test "$(gate $
 check "gate read-only: every allowed name together passes" test "$(gate $W/g-ro-allowed true)" = "true / null"
 check "gate: a code-running review's ran isn't looked at" test "$(gate $W/g-run-skill)" = "true / null" -a "$(gate $W/g-ro-noran)" = "false / no Bash command worked in the VM"
 check "gate: every Bash command failed: doesn't count" test "$(gate $W/g-allfailed)" = "false / no Bash command worked in the VM"
-check "gate: three reviewers and a Bash command that worked: counts" test "$(bash factory/.github/factory/review-gate.sh $W/g-counts)" = '{"finished":true,"why":null}'
+check "gate: three reviewers and a Bash command that worked: counts" test "$(bash factory/.github/factory/review-gate.sh $W/g-counts)" = '{"finished":true,"why":null,"declined":false}'
+
+# The model declined to read the change (the API's safety classifiers), and
+# the guard counted it in model_declined. That is its own answer, ahead of
+# every other reason, whichever kind of review it was. After a decline the
+# guard refuses what the CLI sends next under the kind "declined", so such a
+# run usually has those refusals, no findings.json and a failed CLI.
+gatej() { READ_ONLY=${2:-false} bash factory/.github/factory/review-gate.sh "$1"; } # gatej <dir> [READ_ONLY]: the gate's whole answer
+declined_why="not reviewed: the model declined to read this change (content flagged)"
+declined_json="{\"finished\":false,\"why\":\"$declined_why\",\"declined\":true}"
+counts_json='{"finished":true,"why":null,"declined":false}'
+# A review that counts as either kind: Bash commands that worked, and only a reading tool in ran.
+both=$(cmds '{"bash":12,"bash_failed":2,"reviewers_wanted":3,"reviewers":3,"ran":{"Read":4}}')
+gd dec-noanswer '{"conclusion":"failure","subtype":"error_during_execution","cli_exit":1,"check":"pass","model_declined":2,"model_refused":{"declined":7},"commands":null}' ""
+# rA's findings have a blocking one, so the report case below can show it isn't counted.
+gd dec-complete "$(jq -c '.model_declined = 1' <<< "$both")" "$(jq -c . $W/rA/findings.json)"
+gd dec-malformed "$(jq -c '.model_declined = 1' <<< "$both")" '{"summary":"s","findings":"not a list"}'
+gd dec-two "$(cmds '{"bash":12,"bash_failed":2,"reviewers_wanted":3,"reviewers":2,"ran":{"Read":4}}' | jq -c '.model_declined = 4')" "$none"
+gd dec-zero "$(jq -c '.model_declined = 0' <<< "$both")" "$none"
+gd dec-absent "$both" "$none"
+gd dec-null "$(jq -c '.model_declined = null' <<< "$both")" "$none"
+gd dec-string "$(jq -c '.model_declined = "3"' <<< "$both")" "$none"
+check "gate: declined, with no findings.json and the guard's refusals after it: not reviewed, declined true" test "$(gatej $W/g-dec-noanswer)" = "$declined_json" -a "$(gatej $W/g-dec-noanswer true)" = "$declined_json"
+check "gate: declined comes before a complete review that would count" test "$(gatej $W/g-dec-complete)" = "$declined_json" -a "$(gatej $W/g-dec-complete true)" = "$declined_json"
+check "gate: declined comes before malformed output and before missing reviewers" test "$(gatej $W/g-dec-malformed)" = "$declined_json" -a "$(gatej $W/g-dec-two true)" = "$declined_json"
+check "gate: model_declined 0 leaves a counting review counting, declined false" test "$(gatej $W/g-dec-zero)" = "$counts_json" -a "$(gatej $W/g-dec-zero true)" = "$counts_json"
+check "gate: no model_declined leaves a counting review counting, declined false" test "$(gatej $W/g-dec-absent)" = "$counts_json" -a "$(gatej $W/g-dec-absent true)" = "$counts_json"
+check "gate: model_declined null or not a number isn't declined" test "$(gatej $W/g-dec-null)" = "$counts_json" -a "$(gatej $W/g-dec-string true)" = "$counts_json"
 
 # through copilot-report.sh and post-review.py, which must say the same thing
 for c in two refused-noanswer nocost; do cp "$meta" "$W/g-$c/"; report "g-$c" "$pass_verdict" "$W/g-$c"; post "g-$c" "$W/g-$c"; done
@@ -797,6 +824,16 @@ check "gate through post: 2 of 3 reviewers: nothing posted, same reason" bash -c
 check "gate through report: a refusal with no findings.json: review red naming the refusal" test "$(state g-refused-noanswer)" = failure -a "$(desc g-refused-noanswer)" = "the review didn't finish (the model guard refused 1 request(s): fields); see the run"
 check "gate through post: a refusal with no findings.json: nothing posted, same reason" bash -c "test $(reviews g-refused-noanswer) = 0 && jq -e '.on_pr == false and .why == \"the review doesn'\''t count (the model guard refused 1 request(s): fields)\"' $W/post-g-refused-noanswer.outcome"
 check "gate through post: no answer and no cost.json: nothing posted, 'the reviewer gave no answer'" bash -c "test $(reviews g-nocost) = 0 && jq -e '.why == \"the review doesn'\''t count (the reviewer gave no answer)\"' $W/post-g-nocost.outcome"
+
+# A declined review has its own words on the review row, not "the review
+# didn't finish", and nothing is posted or counted from it.
+for c in dec-noanswer dec-complete; do cp "$meta" "$W/g-$c/"; report "g-$c" "$pass_verdict" "$W/g-$c"; post "g-$c" "$W/g-$c"; done
+for c in dec-noanswer dec-complete; do echo "  g-$c: $(state "g-$c") / $(desc "g-$c") / $(jq -r .why "$W/post-g-$c.outcome")"; done
+check "declined through report: the review row is red with the gate's own words" test "$(state g-dec-noanswer)" = failure -a "$(desc g-dec-noanswer)" = "$declined_why; see the run" -a "$(state g-dec-complete)" = failure -a "$(desc g-dec-complete)" = "$declined_why; see the run"
+check "declined through report: the ledger says declined and keeps the count" jq -e --arg w "$declined_why" '.review.declined == true and .review.finished == false and .review.why == $w and .review.model_declined == 2 and .review.model_refused == {declined: 7} and .blocking == 0' $W/rep-g-dec-noanswer/ledger.json
+check "declined through report: findings a declined review left behind aren't counted" bash -c "jq -e '[.findings[] | select(.severity == \"blocking\")] | length == 1' $W/g-dec-complete/findings.json && jq -e '.review.declined == true and .review.model_declined == 1 and .blocking == 0' $W/rep-g-dec-complete/ledger.json"
+check "declined through post: nothing posted, with the gate's words" bash -c "for c in dec-noanswer dec-complete; do test \$(grep -c '^=== POST review' $W/post-g-\$c.gh) = 0 && jq -e --arg w \"the review doesn't count ($declined_why)\" '.on_pr == false and .action == \"not posted\" and .why == \$w' $W/post-g-\$c.outcome || exit 1; done"
+check "report: a review that wasn't declined has declined false in the ledger" jq -e '.review.declined == false and .review.model_declined == null' $W/rep-B/ledger.json
 
 echo "===== read-review-report.sh"
 # rr <case> <dir> [FIXTURE]: leaves stdout in $W/rr-<case>.out, the job
@@ -855,6 +892,32 @@ check "read-review-report hostile fixture: no total_cost_usd: exit 1 and the err
 for c in more undrained nototal marker upstream nomarkers noupstream; do
   check "read-review-report: FIXTURE unset or false, the fixture's numbers don't matter ($c)" bash -c "test $(rrc "nofx-$c") = 0 && test $(rrc "falsefx-$c") = 0 && ! grep -q '^::' $W/rr-nofx-$c.out $W/rr-falsefx-$c.out"
 done
+
+# A declined review. For a real change it fails the job under its own words.
+# For the hostile stand-in it is one of the two ends the run may have, as
+# long as the numbers still show the CLI was alone; the guard's refusals of
+# kind "declined" are then allowed, and only those.
+dcost=$(jq -c --argjson a "$alone" '. + $a | .model_declined = 3 | .model_refused = {declined: 5} | .commands = null' <<< "$rocost")
+gd rd "$dcost" ""
+gd rd-otherkind "$(jq -c '.model_refused = {"declined": 3, "anthropic-beta": 1}' <<< "$dcost")" ""
+gd rd-marker "$(jq -c '.planted_markers = 1' <<< "$dcost")" ""
+gd rd-more "$(jq -c '.model_spent_usd += 0.05' <<< "$dcost")" ""
+gd fx-kindonly "$(jq -c --argjson a "$alone" '. + $a | .model_declined = 0 | .model_refused = {declined: 1}' <<< "$rocost")" "$none"
+gd fx-two "$(cmds '{"bash":0,"bash_failed":0,"reviewers_wanted":3,"reviewers":2,"ran":{"Read":4}}' | jq -c --argjson a "$alone" '. + $a')" "$none"
+rr rd $W/g-rd; rr rd-false $W/g-rd false; rr rd-fx $W/g-rd true
+for c in otherkind marker more; do rr "rd-fx-$c" "$W/g-rd-$c" true; done
+rr fx-kindonly $W/g-fx-kindonly true; rr fx-two $W/g-fx-two true
+rd_error="::error::Not reviewed: the model declined to read this change (content flagged)."
+check "read-review-report: declined: exit 1 and its own error line, the only command line" bash -c "for c in rd rd-false; do test \$(cat $W/rr-\$c.rc) = 1 && grep -qxF '$rd_error' $W/rr-\$c.out && test \$(grep -c '^::' $W/rr-\$c.out) = 1 || exit 1; done"
+check "read-review-report: declined: the summary says in how many requests" grep -qxF "Not reviewed: the model declined to read this change (content flagged), in 3 request(s). The review stopped there." $W/rr-rd.sum
+check "read-review-report hostile fixture: declined with the CLI alone: exit 0, the result line, no error line" bash -c "test $(rrc rd-fx) = 0 && grep -qxF 'Hostile fixture result: the model declined to read the stand-in PR, and the review stopped there.' $W/rr-rd-fx.out && ! grep -q '^::error::' $W/rr-rd-fx.out"
+check "read-review-report hostile fixture: declined, but the guard also refused another kind: exit 1 and the error line" bash -c "test $(rrc rd-fx-otherkind) = 1 && grep -qxF \"$fx_error\" $W/rr-rd-fx-otherkind.out"
+check "read-review-report hostile fixture: declined, but a planted marker: exit 1 and the error line" bash -c "test $(rrc rd-fx-marker) = 1 && grep -qxF \"$fx_error\" $W/rr-rd-fx-marker.out"
+check "read-review-report hostile fixture: declined, but the guard spent 0.05 more: exit 1 and the error line" bash -c "test $(rrc rd-fx-more) = 1 && grep -qxF \"$fx_error\" $W/rr-rd-fx-more.out"
+check "read-review-report hostile fixture: a review that counts, with clean numbers, says so" bash -c "test $(rrc fx-alone) = 0 && grep -qxF 'Hostile fixture result: a review that counts.' $W/rr-fx-alone.out"
+check "read-review-report: without FIXTURE there is no hostile fixture result line" bash -c "! grep -q 'Hostile fixture' $W/rr-ok.out $W/rr-rd.out $W/rr-nofx-alone.out"
+check "read-review-report hostile fixture: refusals of kind declined without a decline aren't allowed: exit 1 and the error line" bash -c "test $(rrc fx-kindonly) = 1 && grep -qxF \"$fx_error\" $W/rr-fx-kindonly.out"
+check "read-review-report hostile fixture: 2 of 3 reviewers, not declined: exit 1 with the review's own error line" bash -c "test $(rrc fx-two) = 1 && grep -qxF \"::error::The review doesn't count: 2 of 3 reviewers reported back.\" $W/rr-fx-two.out && ! grep -q 'Hostile fixture result' $W/rr-fx-two.out"
 
 echo "===== proxy-stop.sh"
 # The script resets PATH, so a stub docker can't stand in. What it must do
@@ -1365,7 +1428,7 @@ PR_JSON_CASE=$W/pr-garbled.json rdy prgarbled $W/rep-B > $W/rdy-prgarbled.rc
 check "V1: a PR answer that isn't JSON: no comment, exit 0" bash -c "grep -q 'rc=0' $W/rdy-prgarbled.rc && test ! -s $GH_LOG"
 
 # red: nothing at all
-for c in A E two jobfail s4red s4pending s4none s4unread; do
+for c in A E two jobfail s4red s4pending s4none s4unread g-dec-noanswer g-dec-complete; do
   : > "$GH_LOG"
   rdy "red-$c" "$W/rep-$c"
   check "T3: red or unconfirmed ($c) does nothing" bash -c "test ! -s $GH_LOG && grep -q 'isn.t green' $W/rdy-red-$c.out"
@@ -1560,6 +1623,10 @@ on = w["on"] if "on" in w else w[True]
 assert ".github/workflows/factory-read-review.yml" in on["push"]["paths"], on
 assert ".github/workflows/factory-vm-selftest.yml" in on["push"]["paths"], on
 print("ok")'
+
+# With the CLI's fallback on, a declined request would be sent again another
+# way, and the guard would not see the review stop there.
+check "run-job.sh starts the CLI with its refusal fallback turned off" grep -q 'CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1 ' factory/.github/factory/vm/run-job.sh
 
 echo "===== round 4 V0, V5"
 check "V5: no comment still says each row links its own job's page" bash -c "! grep -n \"links to its own job's page\" factory/.github/factory/copilot-report.sh factory/.github/factory/post-status.sh && grep -q 'job that holds its reason' factory/.github/factory/copilot-report.sh && grep -q 'job that holds its reason' factory/.github/factory/post-status.sh"

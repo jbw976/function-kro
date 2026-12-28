@@ -33,6 +33,14 @@ million, that's $8.64 a request, so a job spends at most budget_usd + 4 x
 $8.64 = $40.56. The prices belong to the model, so a model change needs new
 prices.
 
+When the model declines a request (the API's safety classifiers end an
+answer with stop_reason "refusal", most often over security content), the
+review stops there: the guard counts it and forwards nothing more for the
+job. A reviewer that carried on would be reviewing with part of the change
+unread, and the CLI's own way on, a retry on another model, isn't something
+this guard allows (run-job.sh turns it off). Requests already in flight
+finish, at most max_in_flight - 1 of them.
+
 A caller that stops reading but keeps its connection open is dropped after
 TIMEOUT seconds, and its answer is then read to its end and counted like a
 hung-up caller's.
@@ -40,7 +48,8 @@ hung-up caller's.
 Env: MODEL_CONFIG (reviewer/model.json), STATE (a JSON file the guard alone
 writes: requests that passed its checks, messages forwarded, count_tokens
 forwarded, dollars spent, refusals by kind, upstream_errors (forwarded
-requests the upstream refused as malformed or unauthorised), and active, the requests it
+requests the upstream refused as malformed or unauthorised), declined
+(answers in which the model declined), and active, the requests it
 is still handling; the runner's ledger reads it once active is 0, since an
 answer can still be arriving after its caller, or the whole VM, is gone, and
 a refusal fails the review's status, since a refused request is work the
@@ -141,6 +150,7 @@ spent = 0.0
 refused = {}
 active = 0
 upstream_errors = 0
+declined = 0
 # Upstream answers that mean the request itself was wrong.
 MALFORMED = (400, 401, 403, 404, 422)
 
@@ -172,6 +182,7 @@ class Usage:
     def __init__(self):
         self.tokens = {}
         self.final = False
+        self.declined = False
         self.buf = b""
 
     def keep(self, k, v):
@@ -196,6 +207,11 @@ class Usage:
         # A whole answer's usage is final; in a stream only message_delta's is.
         if isinstance(e.get("usage"), dict) and e.get("type") in ("message", "message_delta"):
             self.final = True
+        # The model declined: a whole answer says so itself, a stream in its
+        # message_delta.
+        d = e.get("delta")
+        if e.get("stop_reason") == "refusal" or (isinstance(d, dict) and d.get("stop_reason") == "refusal"):
+            self.declined = True
 
     def feed(self, chunk):
         """Reads the data lines of an event stream as they pass."""
@@ -235,7 +251,7 @@ def save_state():
     with open(tmp, "w") as f:
         json.dump({"requests": count, "forwarded": forwarded, "count_tokens": counted_tokens,
                    "spent_usd": round(spent, 6), "refused": refused, "active": active,
-                   "upstream_errors": upstream_errors}, f)
+                   "upstream_errors": upstream_errors, "declined": declined}, f)
     os.replace(tmp, STATE)
 
 
@@ -373,17 +389,19 @@ class Handler(BaseHTTPRequestHandler):
         return path, raw, body
 
     def forward(self, path, raw, body):
-        global count, forwarded, counted_tokens, spent, upstream_errors
+        global count, forwarded, counted_tokens, spent, upstream_errors, declined
         # Requests that pass the checks above count, refused for the budget
         # or not, so the count cap still holds once the budget is spent.
         with lock:
             count += 1
-            n, so_far = count, spent
+            n, so_far, stopped = count, spent, declined
             save_state()
         if n > MAX_REQUESTS:
             return self.refuse(403, "request cap", "request %d is past this job's cap of %d" % (n, MAX_REQUESTS))
         if so_far >= BUDGET:
             return self.refuse(403, "budget", "this job's answers have cost $%.2f, past its budget of $%.2f" % (so_far, BUDGET))
+        if stopped:
+            return self.refuse(403, "declined", "the model declined an earlier request of this job, so the review has stopped")
         with lock:
             if path == MESSAGES:
                 forwarded += 1
@@ -486,8 +504,12 @@ class Handler(BaseHTTPRequestHandler):
                 # refuse (FIELDS).
                 if status in MALFORMED and "temperature" not in body:
                     upstream_errors += 1
+                if usage.declined:
+                    declined += 1
                 save_state()
             log("request %d: cost $%.4f, job total $%.4f" % (n, cost, total))
+            if usage.declined:
+                log("request %d: the model declined (stop_reason refusal); nothing more is forwarded for this job" % n)
 
 
 with lock:

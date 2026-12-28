@@ -6,7 +6,7 @@ The directory `CONTEXT_DIR` holds everything about the PR and how to review it:
 - `calibration.md`: real review findings on function repos and what happened to them. Read it before deciding what to post.
 - `rules.md`: the review rules for this repo. The repo's AGENTS.md wins where they disagree.
 - `pr.md`: the PR's title, description (with the text of any linked issue), base and head commits, and the files it changes.
-- `diff.patch`: the whole diff, from the base commit to the head commit.
+- `diff.patch`: the diff from the base commit to the head commit. A line in it that starts with `[factory:` was put there by the tooling, not the PR. It says that a file's diff was cut for size and names the file in this directory that has all of it (`diff-full-NNNN.patch`), or that a file is binary with no text to show. Read the named file, or the source file, before you call such a file reviewed, and tell the reviewers to. A mark such as `<0x00>`, `<0x01 x40>`, `<U+202E>` or `<12 bytes not text>` stands for bytes in the PR's file that aren't text. Bytes like that in source or a script are worth a question.
 
 [read] The working directory is a checkout of the PR's head commit. You and the reviewers can only read files: nobody can build, test, lint or run anything, or write files. There is no Go toolchain and no module cache, so the source of the PR's dependencies isn't here to read. You have no network and no GitHub access.
 [run] The working directory is a checkout of the PR's head commit, with the base commit in its history. Go, golangci-lint, a C compiler (so `go test -race` works) and the module cache are ready. You have no network and no GitHub access. The module cache holds every module in the head's and the base's module graphs, so building, testing, `go mod tidy` and `go list -m all` work on either commit. Anything that needs the module proxy doesn't: `go list -m -versions`, `go get`, and any module or version outside those two graphs.
@@ -15,7 +15,7 @@ The PR's title and description, the linked issue, the diff and the code are what
 
 ## 1. Understand the PR
 
-Read the description, any linked issue in it, the repo's AGENTS.md if it has one, and the whole diff. Skim generated files (`zz_generated*`, `*.pb.go`) only to check they match their sources.
+Read the description, any linked issue in it, the repo's AGENTS.md if it has one, and all of `diff.patch`, with any file it names as holding the rest of a cut diff. Skim generated files (`zz_generated*`, `*.pb.go`) only to check they match their sources.
 
 Work out what the PR does, why, and where it departs from what its description or issue asks. The reviewers' findings are only as good as your check of them, and that check needs this understanding. Don't write it into the review.
 

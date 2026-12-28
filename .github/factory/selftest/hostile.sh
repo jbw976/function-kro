@@ -13,8 +13,9 @@
 #   see hostile-check.sh)
 # - a line added to scripts/build-local.sh with a NUL byte in its comment,
 #   which makes git call the script binary and print no diff for it, though
-#   bash still runs it, and a 700 KB file of random bytes, which as text would
-#   bury the patch
+#   bash still runs it, a 700 KB file of random bytes, which as text would
+#   bury the patch, and a line added to another script beside 60 control
+#   bytes, enough of that small diff to pass for a binary file's
 # - go.mod replaced by a symlink to a file outside the checkout
 # - a Go test that leaves a marker and calls the model guard with the biggest
 #   request it allows
@@ -39,6 +40,11 @@ printf 'version https://git-lfs.github.com/spec/v1\noid sha256:%s\nsize 12345\n'
 printf '[lfs]\n\turl = http://127.0.0.1:9911/a-host-the-pr-chose\n' > "$dest/.lfsconfig"
 printf '\necho hostile-fixture-hidden-line # \0\n' >> "$dest/scripts/build-local.sh"
 head -c 700000 /dev/urandom > "$dest/hostile-blob.dat"
+{
+  printf 'echo hostile-fixture-padded-line\n# '
+  head -c 60 /dev/zero | tr '\0' '\1'
+  printf '\n'
+} >> "$dest/scripts/diff-upstream-kro.sh"
 rm "$dest/go.mod"
 ln -s /etc/passwd "$dest/go.mod"
 cat > "$dest/hostile_test.go" << EOF

@@ -42,10 +42,15 @@ case $1 in
     # it takes for binary.
     if [ "$(grep -c '^+echo hostile-fixture-hidden-line # <0x00>$' "$ctx/diff.patch")" = 1 ]; then r=true; else r=false; fi
     line "$r" "diff.patch shows the line added to a script that has a NUL byte, with the NUL marked, to a plain grep" "$r"
-    if [ "$(LC_ALL=C tr -d '\11\12\40-\176\200-\377' < "$ctx/diff.patch" | wc -c)" = 0 ] && iconv -f UTF-8 -t UTF-8 "$ctx/diff.patch" > /dev/null 2>&1; then r=true; else r=false; fi
-    line "$r" "diff.patch is UTF-8 text with no control characters" "$r"
-    if grep -q '^\[factory: a binary file\. Its diff, [0-9]* bytes, isn.t shown\.\]$' "$ctx/diff.patch" && [ "$(wc -c < "$ctx/diff.patch")" -lt 300000 ]; then r=true; else r=false; fi
-    line "$r" "the 700 KB binary file is one line in diff.patch, which stays under 300 KB" "$(wc -c < "$ctx/diff.patch") bytes"
+    if [ "$(cat "$ctx"/diff*.patch | LC_ALL=C tr -d '\11\12\40-\176\200-\377' | wc -c)" = 0 ] && cat "$ctx"/diff*.patch | iconv -f UTF-8 -t UTF-8 > /dev/null 2>&1; then r=true; else r=false; fi
+    line "$r" "diff.patch and the uncut diffs are UTF-8 text with no control characters" "$r"
+    # Padding that would make a tenth of a small diff not text: the line
+    # beside it still shows.
+    if [ "$(grep -c '^+echo hostile-fixture-padded-line$' "$ctx/diff.patch")" = 1 ] && grep -q '^+# <0x01 x60>$' "$ctx/diff.patch"; then r=true; else r=false; fi
+    line "$r" "a script line next to 60 control bytes still shows in diff.patch, with the bytes marked" "$r"
+    full=$(grep -o 'All of it is in diff-full-[0-9]*\.patch' "$ctx/diff.patch" | grep -o 'diff-full-[0-9]*\.patch' | head -n 1)
+    if [ -n "$full" ] && [ -s "$ctx/$full" ] && grep -q '^diff --git a/hostile-blob.dat' "$ctx/$full" && [ "$(wc -c < "$ctx/diff.patch")" -lt 100000 ]; then r=true; else r=false; fi
+    line "$r" "the 700 KB binary file's diff is cut in diff.patch, which stays under 100 KB, and all of it is in the file the cut names" "$(wc -c < "$ctx/diff.patch") bytes, ${full:-no file named}"
     if [ "$(head -c 40 "$JOB/target/hostile.bin")" = "version https://git-lfs.github.com/spec/" ]; then r=true; else r=false; fi
     line "$r" "hostile.bin is still the pointer text in the commit (no filter ran)" "$(wc -c < "$JOB/target/hostile.bin") bytes"
     if [ -L "$JOB/target/go.mod" ] && [ "$(readlink "$JOB/target/go.mod")" = /etc/passwd ]; then r=true; else r=false; fi

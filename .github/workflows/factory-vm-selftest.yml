@@ -152,9 +152,11 @@ jobs:
         run: /usr/bin/bash factory/.github/factory/selftest/check.sh
 
       # Before any step we didn't write: actions/checkout's post step runs
-      # `git` found through the runner's default PATH, which has directories
-      # the guard's and the VM's users can write. So the key is gone from the
-      # runner before then (proxy-stop.sh).
+      # `git` found through the runner's default PATH. proxy.sh takes write
+      # access to that PATH from the guard's and the VM's users, and this
+      # removes the key file and the proxy that held the key before then
+      # (proxy-stop.sh). The runner's own worker process still holds the key
+      # until the job ends.
       - name: Take the key off the runner
         if: always()
         shell: /usr/bin/bash -e {0}

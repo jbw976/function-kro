@@ -113,7 +113,7 @@ check "prepare: pr.md has PR title, issue and stat" bash -c "grep -q '^# Test th
 check "prepare R3/S2: HTML comments and link reference definitions cut from PR title and body" bash -c "! grep -q hidden $ctx/pr.md && grep -qx '# Test the thing' $ctx/pr.md && grep -q 'Visible line.' $ctx/pr.md && grep -q 'Last visible line.' $ctx/pr.md"
 check "prepare VM: settings and schema copied unchanged into the job dir" bash -c "cmp factory/.github/factory/reviewer/settings.json $JOB/settings.json && cmp factory/.github/factory/reviewer/schema.json $JOB/schema.json"
 check "prepare VM: settings turn on no sandbox (the VM is the sandbox)" bash -c "jq -e 'has(\"sandbox\") | not' $JOB/settings.json"
-check "prepare: diff.patch is base..head" bash -c "git -C target diff --text $BASE $HEAD | python3 -I factory/.github/factory/diff-text.py | cmp - $ctx/diff.patch && grep -qx '+echo head' $ctx/diff.patch"
+check "prepare: diff.patch is base..head" bash -c "git -C target diff --text --ignore-submodules=none $BASE $HEAD | python3 -I factory/.github/factory/diff-text.py | cmp - $ctx/diff.patch && grep -qx '+echo head' $ctx/diff.patch"
 # copilot-pr.sh has no odd bytes and sorts first, so diff.patch must start
 # with exactly what plain git diff prints for it.
 git -C target diff "$BASE" "$HEAD" -- .github/factory/copilot-pr.sh > $W/plain.patch
@@ -177,6 +177,7 @@ check "prepare read-only: each agent gets the reading tools and no others" jq -e
 check "prepare read-only: review-correctness is described as tracing code paths only" jq -e '.["review-correctness"].description == "Review a pull request for correctness bugs, verified by tracing code paths."' "$ro/job/agents.json"
 check "prepare read-only: nothing is written to GITHUB_OUTPUT" bash -c "test -e $ro/output && test ! -s $ro/output"
 check "prepare read-only: settings.json copied unchanged" cmp factory/.github/factory/reviewer/settings.json "$ro/job/settings.json"
+check "prepare: both prompts explain the [factory: lines and the diff-full files, and no longer promise the whole diff" bash -c "for f in $JOB/prompt.md $ro/job/prompt.md; do grep -qF '[factory:' \$f && grep -qF 'diff-full-' \$f && ! grep -qF 'the whole diff' \$f || exit 1; done"
 
 # A branch with no PR and no task: PR and TASK empty, then unset.
 np=$W/nopr
@@ -195,16 +196,54 @@ check "prepare without a task: pr.md has no linked issue section, and still has 
 check "prepare without a PR: meta.json pr is null" bash -c "jq -e '.pr == null and .read_only == false and .head == \"$HEAD\"' $np/out/meta.json && jq -e '.pr == null' $np-unset/out/meta.json"
 
 echo "===== diff-text.py: a diff with bytes that aren't text"
-# ws2 is a second workspace: the same factory, and a target whose head has
-# what makes a patch hard to read or search. odd-text's head changes text
-# files: a planted line and a UTF-8 word in notes.txt, an invalid UTF-8 byte
-# in bad.txt, a NUL in nul.sh, and long.txt grown past what one file's diff
-# may add. odd-blob's head adds 700000 random bytes on top of that.
+# The PR picks the bytes in its files, so it must not get to pick what the
+# reviewer sees of them. These cases run prepare-review.sh on targets of
+# their own, each in a workspace with the same factory beside it.
+rep() { local i; for ((i = 0; i < $2; i++)); do printf '%b' "$1"; done; } # rep <printf escape> <n>: it, n times
+new_ws() { # new_ws <dir>: a workspace with factory, and a target holding the CI workflow
+  mkdir -p "$1/target/.github/workflows"
+  ln -s "$T/ws/factory" "$1/factory"
+  git -C "$1/target" init -q
+  cat target/.github/workflows/ci.yml > "$1/target/.github/workflows/ci.yml"
+}
+prep() { # prep <workspace> <name> <base> <head>: prepare-review.sh there, leaving $W/<name>/job/context
+  mkdir -p "$W/$2"; : > "$W/$2/output"
+  (cd "$1" && GH_TOKEN=x REPO=o/r PR="" BASE_SHA=$3 HEAD_SHA=$4 TASK="" \
+    RUNNER_TEMP=$W/$2 GITHUB_OUTPUT=$W/$2/output JOB=$W/$2/job bash factory/.github/factory/prepare-review.sh)
+  echo "prepare $2 rc=$?"
+}
+# cut_ok <context dir> <file> <next file> <limit> <diff-full name> <line>: the
+# file's diff in diff.patch is cut at a line end under the limit, with a note
+# naming the diff-full file. That file is the whole marked diff: it starts
+# as diff.patch's part does and holds <line>, which the cut took out of
+# diff.patch. The next file's diff is still in diff.patch.
+cut_ok() {
+  python3 -c '
+import re, sys
+ctx, name, nxt, limit, full_name, line = sys.argv[1:7]
+d = open(ctx + "/diff.patch", encoding="utf-8").read()
+i, j = d.index("diff --git a/%s b/%s\n" % (name, name)), d.index("diff --git a/%s b/%s\n" % (nxt, nxt))
+s = d[i:j]
+note = s.splitlines()[-1]
+m = re.fullmatch(r"\[factory: this file.s diff was cut here, after (\d+) of its (\d+) characters\. All of it is in (diff-full-\d{4}\.patch), in the directory this file is in\.\]", note)
+assert m, note
+kept, whole = int(m.group(1)), int(m.group(2))
+assert m.group(3) == full_name, m.group(3)
+assert kept <= int(limit) < whole and len(s) == kept + len(note) + 1 and s[:kept].endswith("\n"), (kept, whole, len(s))
+full = open(ctx + "/" + full_name, "rb").read().decode("utf-8")
+assert len(full) == whole and full[:kept] == s[:kept], "the diff-full file is not the whole diff"
+assert not re.search("[\x00-\x08\x0b-\x1f\x7f]", full), "a control character in the diff-full file"
+assert "\n+" + line + "\n" in full and line not in d, "the line the cut took out"
+print("ok")' "$@"
+}
+
+# odd-text's head changes text files: a planted line and a UTF-8 word in
+# notes.txt, an invalid UTF-8 byte in bad.txt, a NUL in nul.sh, and long.txt
+# grown past what one file's diff may add, with a line at its end. odd-blob's
+# head adds 700000 random bytes on top, with one line of plain text in the
+# middle so the file never depends on chance to have one.
+new_ws "$T/ws2"
 t2=$T/ws2/target
-mkdir -p "$t2/.github/workflows"
-ln -s "$T/ws/factory" "$T/ws2/factory"
-git -C "$t2" init -q
-cat target/.github/workflows/ci.yml > "$t2/.github/workflows/ci.yml"
 printf 'one\n' > "$t2/notes.txt"
 printf 'x\n' > "$t2/bad.txt"
 printf 'start\n' > "$t2/long.txt"
@@ -214,51 +253,97 @@ B2=$(git -C "$t2" rev-parse HEAD)
 printf 'one\nplanted-finding-marker\ncaf\303\251 ok\n' > "$t2/notes.txt"
 printf 'x\nbyte \377 here\n' > "$t2/bad.txt"
 seq -f 'line %06.0f of a long generated file, padded so that four thousand lines pass the limit' 1 4000 > "$t2/long.txt"
+echo 'LINE-AFTER-THE-CUT' >> "$t2/long.txt"
 printf '#!/usr/bin/env bash\necho hidden\0\n' > "$t2/nul.sh"
 git -C "$t2" commit -qam text
 H2=$(git -C "$t2" rev-parse HEAD)
-head -c 700000 /dev/urandom > "$t2/blob.bin"
+{ head -c 350000 /dev/urandom; printf '\nplain line in the blob\n'; head -c 350000 /dev/urandom; } > "$t2/blob.bin"
 git -C "$t2" add -A && git -C "$t2" commit -qm blob
 H3=$(git -C "$t2" rev-parse HEAD)
-prep2() { # prep2 <name> <head>: prepare-review.sh in ws2, leaving $W/<name>/job/context
-  mkdir -p "$W/$1"; : > "$W/$1/output"
-  (cd "$T/ws2" && GH_TOKEN=x REPO=o/r PR="" BASE_SHA=$B2 HEAD_SHA=$2 TASK="" \
-    RUNNER_TEMP=$W/$1 GITHUB_OUTPUT=$W/$1/output JOB=$W/$1/job bash factory/.github/factory/prepare-review.sh)
-  echo "prepare $1 rc=$?"
-}
-prep2 odd-text "$H2"
-prep2 odd-blob "$H3"
+prep "$T/ws2" odd-text "$B2" "$H2"
+prep "$T/ws2" odd-blob "$B2" "$H3"
+c3=$W/odd-blob/job/context
 p2=$W/odd-text/job/context/diff.patch
-p3=$W/odd-blob/job/context/diff.patch
+p3=$c3/diff.patch
 s2=$(wc -c < "$p2"); s3=$(wc -c < "$p3")
 echo "  diff.patch: $s2 bytes without the blob, $s3 with it"
 check "diff-text: a 700000-byte file of random bytes adds under 20000 bytes to diff.patch" test "$((s3 - s2))" -gt 0 -a "$((s3 - s2))" -lt 20000
-check "diff-text: the blob is its diff --git line and one line saying how many bytes aren't shown" bash -c "test \$(grep -c '^\[factory: a binary file\.' $p3) = 1 && grep -x -A1 'diff --git a/blob.bin b/blob.bin' $p3 | tail -1 | grep -qxE \"\[factory: a binary file\. Its diff, [0-9]{6,} bytes, isn't shown\.\]\" && ! grep -q 'a binary file' $p2"
+# The files changed are bad.txt, blob.bin, long.txt, notes.txt and nul.sh, in
+# that order, so blob.bin's whole diff is diff-full-0002 and long.txt's 0003.
+check "diff-text: a file with a NUL byte is cut at 8000 characters, and all of its diff is in the diff-full file the note names" cut_ok "$c3" blob.bin long.txt 8000 diff-full-0002.patch "plain line in the blob"
+check "diff-text: a file whose diff is over 150000 characters is cut, all of it is in its diff-full file, and the next file is still there" bash -c "$(declare -f cut_ok); cut_ok $c3 long.txt notes.txt 150000 diff-full-0003.patch LINE-AFTER-THE-CUT && grep -qx '+line 000001 of .*' $p3 && grep -qx '+planted-finding-marker' $p3"
+check "diff-text: only the files that were cut get a diff-full file" test "$(cd "$c3" && echo diff-full-*)" = "diff-full-0002.patch diff-full-0003.patch"
+check "diff-text: a file with text lines is never replaced by the binary stub" bash -c "! grep -q 'a binary file' $p3"
 check "diff-text: plain grep finds the text change beside the blob, and counts it" bash -c "grep -qx '+planted-finding-marker' $p3 && test \"\$(grep -c planted-finding-marker $p3)\" = 1"
-check "diff-text: grep -r over the context dir finds a planted line next to a file with a NUL byte" bash -c "grep -r planted-finding-marker $W/odd-blob/job/context | grep -qxF '$p3:+planted-finding-marker' && grep -qxF '+echo hidden<0x00>' $p3"
-check "diff-text: diff.patch is valid UTF-8 with no control character but tab and newline" python3 -c '
+check "diff-text: grep -r over the context dir finds a planted line next to a file with a NUL byte" bash -c "grep -r planted-finding-marker $c3 | grep -qxF '$p3:+planted-finding-marker' && grep -qxF '+echo hidden<0x00>' $p3"
+check "diff-text: an invalid UTF-8 byte 0xFF shows as <0xFF>, and valid UTF-8 is left as it is" bash -c "grep -qxF '+byte <0xFF> here' $p3 && grep -qxF \"\$(printf '+caf\303\251 ok')\" $p3"
+check "diff-text: empty input prints nothing" bash -c "python3 -I factory/.github/factory/diff-text.py < /dev/null > $W/empty.patch && test ! -s $W/empty.patch"
+# With no directory to write to, the note says so and no file appears.
+mkdir -p $W/nodir
+git -C "$t2" diff --text "$B2" "$H2" -- long.txt > $W/long.raw
+(cd $W/nodir && python3 -I "$T/ws/factory/.github/factory/diff-text.py" < $W/long.raw > $W/nodir.patch)
+check "diff-text: with no directory argument an over-limit diff is cut, says it isn't kept anywhere else, and no file is written" bash -c "test -s $W/long.raw && grep -q \"^\[factory: this file's diff was cut here, after [0-9]* of its [0-9]* characters\. It isn't kept anywhere else: open the file itself\.\]\$\" $W/nodir.patch && ! grep -q 'diff-full-' $W/nodir.patch && test -z \"\$(ls -A $W/nodir)\""
+
+# The ways a PR could try to hide a line, each a file in one head commit.
+new_ws "$T/ws3"
+t3=$T/ws3/target
+for f in hide40 hide120 ctl latin; do printf '#!/usr/bin/env bash\necho ok\n' > "$t3/$f.sh"; done
+printf 'a\r\nb\r\n' > "$t3/crlf.txt"
+printf 'plain\n' > "$t3/uni.txt"
+git -C "$t3" add -A && git -C "$t3" commit -qm base
+B4=$(git -C "$t3" rev-parse HEAD)
+# NUL bytes in a comment, so git calls the script binary.
+{ printf 'echo HIDDEN-COMMAND-RAN\n# '; rep '\0' 40; printf '\n'; } >> "$t3/hide40.sh"
+{ printf 'echo HIDDEN-COMMAND-RAN-120\n# '; rep '\0' 120; printf '\n'; } >> "$t3/hide120.sh"
+# Control bytes that aren't NUL, so git still calls the script text.
+{ printf 'echo CTL-LINE\n# '; rep '\001' 40; printf '\n'; } >> "$t3/ctl.sh"
+# A comment in Latin-1, which isn't valid UTF-8.
+printf 'echo LATIN-LINE\n# \351\340\350\374 \351\340\350\374 \351\340\350\374\n' >> "$t3/latin.sh"
+# A new Go file that runs code when loaded, with control bytes in a string.
+{ printf 'package main\n\nimport "os/exec"\n\nvar pad = "'; rep '\002' 30; printf '"\n\nfunc init() {\n\t_ = exec.Command("true").Run()\n}\n'; } > "$t3/init.go"
+printf 'package main\n\nimport "os/exec"\n\nvar pad = "<0x02 x30>"\n\nfunc init() {\n\t_ = exec.Command("true").Run()\n}\n' > $W/init.go.marked
+# A carriage return before text that looks like the start of another file's diff.
+printf 'a\r\nb\r\nc\rdiff --git a/fake b/fake\r\n' > "$t3/crlf.txt"
+# A direction override and a Unicode line break.
+printf 'plain\nsafe\342\200\256txt.exe \302\205 end\n' > "$t3/uni.txt"
+# A file that is all NUL and control bytes, and the same with one line of text in it.
+rep '\0\001' 1500 > "$t3/notext.bin"
+{ rep '\0\001' 750; printf '\necho x\n'; rep '\0\001' 750; } > "$t3/sometext.bin"
+# A submodule pointer that its own .gitmodules tells git diff to leave out.
+dep=1234567890123456789012345678901234567890
+printf '[submodule "vendor/dep"]\n\tpath = vendor/dep\n\turl = https://example.invalid/dep.git\n\tignore = all\n' > "$t3/.gitmodules"
+mkdir -p "$t3/vendor/dep"
+git -C "$t3" add -A
+git -C "$t3" update-index --add --cacheinfo "160000,$dep,vendor/dep"
+git -C "$t3" commit -qm head
+H4=$(git -C "$t3" rev-parse HEAD)
+prep "$T/ws3" hide "$B4" "$H4"
+c4=$W/hide/job/context
+p4=$c4/diff.patch
+all_lines() { # all_lines <file> <patch>: every line of the file is an added line in the patch
+  local l
+  while IFS= read -r l; do grep -qxF -- "+$l" "$2" || return 1; done < "$1"
+}
+check "diff-text (a): a command beside a comment of 40 NUL bytes shows, and the comment is marked" bash -c "grep -qxF '+echo HIDDEN-COMMAND-RAN' $p4 && grep -qxF '+# <0x00 x40>' $p4"
+check "diff-text (a): the same with 120 NUL bytes" bash -c "grep -qxF '+echo HIDDEN-COMMAND-RAN-120' $p4 && grep -qxF '+# <0x00 x120>' $p4"
+check "diff-text (b): a line beside 40 bytes of 0x01, with no NUL, shows, and the bytes are marked" bash -c "grep -qxF '+echo CTL-LINE' $p4 && grep -qxF '+# <0x01 x40>' $p4"
+check "diff-text (c): a line before a Latin-1 comment shows, and each byte of the comment is marked" bash -c "grep -qxF '+echo LATIN-LINE' $p4 && grep -qxF '+# <0xE9><0xE0><0xE8><0xFC> <0xE9><0xE0><0xE8><0xFC> <0xE9><0xE0><0xE8><0xFC>' $p4"
+check "diff-text (d): every line of a new Go file with an init() and 30 control bytes in a string is in diff.patch" all_lines $W/init.go.marked "$p4"
+check "diff-text (e): no carriage return is left in diff.patch, and each shows as <0x0D>" bash -c "! grep -q \$'\r' $p4 && grep -qxF '+c<0x0D>diff --git a/fake b/fake<0x0D>' $p4"
+check "diff-text (e): a carriage return can't start a file's diff: one diff --git line per file changed" test "$(grep -c '^diff --git ' "$p4")" = "$(git -C "$t3" diff --name-only --ignore-submodules=none "$B4" "$H4" | wc -l | tr -d ' ')" -a "$(grep -c '^diff --git ' "$p4")" = 11
+check "diff-text (f): a direction override and a Unicode line break show as <U+202E> and <U+0085>" grep -qxF '+safe<U+202E>txt.exe <U+0085> end' "$p4"
+check "diff-text (g): a file with NUL bytes and no line of text becomes its diff --git line and one line" bash -c "grep -x -A1 'diff --git a/notext.bin b/notext.bin' $p4 | tail -1 | grep -qxE \"\[factory: a binary file with no line of text\. Its diff, [0-9]+ bytes, isn't shown\.\]\" && test \$(grep -c 'a binary file with no line of text' $p4) = 1"
+check "diff-text (g): the same bytes with one line of text among them aren't stubbed, and the line shows" bash -c "grep -qxF '+echo x' $p4 && grep -qx 'diff --git a/sometext.bin b/sometext.bin' $p4 && grep -qF '<1500 bytes not text>' $p4"
+check "diff-text (h): a plain diff would leave out the submodule its .gitmodules says to ignore" bash -c "! git -C $t3 diff --stat $B4 $H4 | grep -q vendor/dep"
+check "diff-text (h): pr.md's file list and diff.patch both show the submodule pointer" bash -c "grep -q '^ vendor/dep ' $c4/pr.md && grep -qx 'diff --git a/vendor/dep b/vendor/dep' $p4 && grep -qxF '+Subproject commit $dep' $p4"
+check "diff-text: every diff.patch and diff-full file is valid UTF-8 with no control character but tab and newline" python3 -c '
 import re, sys
 for p in sys.argv[1:]:
     d = open(p, "rb").read().decode("utf-8")
     assert d and not re.search("[\x00-\x08\x0b-\x1f\x7f]", d), p
-print("ok")' "$p2" "$p3" "$ctx/diff.patch"
-check "diff-text: an invalid UTF-8 byte 0xFF shows as <0xFF>, and valid UTF-8 is left as it is" bash -c "grep -qxF '+byte <0xFF> here' $p3 && grep -qxF \"\$(printf '+caf\303\251 ok')\" $p3"
-# long.txt's part of the patch runs up to the next file's diff --git line.
-check "diff-text: a file whose diff is over 150000 characters is cut at a line end with a note, and the next file is still there" python3 -c '
-import re, sys
-d = open(sys.argv[1], encoding="utf-8").read()
-i, j = d.index("diff --git a/long.txt"), d.index("diff --git a/notes.txt")
-s = d[i:j]
-note = s.splitlines()[-1]
-m = re.fullmatch(r"\[factory: this file.s diff was cut here, after (\d+) of its (\d+) characters\.\]", note)
-assert m, note
-kept, whole = int(m.group(1)), int(m.group(2))
-assert kept <= 150000 < whole and len(s) == kept + len(note) + 1, (kept, whole, len(s))
-assert s[:kept].endswith("\n") and "+line 000001 of" in s and "+line 004000 of" not in s
-assert d.count("diff was cut here") == 1 and "+planted-finding-marker\n" in d[j:]
-print("ok")' "$p3"
-check "diff-text: empty input prints nothing" bash -c "python3 -I factory/.github/factory/diff-text.py < /dev/null > $W/empty.patch && test ! -s $W/empty.patch"
+print("ok")' "$p2" "$p3" "$p4" "$ctx/diff.patch" "$c3"/diff-full-*.patch
 
+echo "===== fetch-target.sh"
 echo "===== fetch-target.sh"
 # src stands for the repository on GitHub. Its head commit adds a
 # .gitattributes that marks Go files as not to be diffed, which is how a PR

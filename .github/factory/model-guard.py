@@ -40,7 +40,7 @@ hung-up caller's.
 Env: MODEL_CONFIG (reviewer/model.json), STATE (a JSON file the guard alone
 writes: requests that passed its checks, messages forwarded, count_tokens
 forwarded, dollars spent, refusals by kind, upstream_errors (forwarded
-requests the upstream refused or didn't answer), and active, the requests it
+requests the upstream refused as malformed or unauthorised), and active, the requests it
 is still handling; the runner's ledger reads it once active is 0, since an
 answer can still be arriving after its caller, or the whole VM, is gone, and
 a refusal fails the review's status, since a refused request is work the
@@ -137,6 +137,8 @@ spent = 0.0
 refused = {}
 active = 0
 upstream_errors = 0
+# Upstream answers that mean the request itself was wrong.
+MALFORMED = (400, 401, 403, 404, 422)
 
 
 def fetches(o):
@@ -259,6 +261,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, *args):
         pass
+
+    def send_error(self, code, message=None, explain=None):
+        """What the HTTP layer turns away before any do_ method runs (a
+        method we don't define, an unknown HTTP version, too many or too long
+        headers, a first line that isn't a request line) is a refusal like
+        ours: counted, under "http", and logged."""
+        with lock:
+            refused["http"] = refused.get("http", 0) + 1
+            save_state()
+        log("refused by the HTTP layer with %s: %s" % (code, message))
+        super().send_error(code, message, explain)
 
     def refuse(self, code, kind, why):
         """Refuses the request, counting it under kind, a fixed word of ours
@@ -459,11 +472,15 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 spent += cost
                 total = spent
-                # A forwarded request the upstream refused or never answered
-                # costs nothing, so spend can't show it. The CLI's own
-                # requests are well formed, so a count here is a sign that
-                # something else is calling.
-                if status is None or status >= 400:
+                # A forwarded request the upstream refused as malformed or
+                # unauthorised costs nothing, so spend can't show it. The
+                # CLI's own requests are well formed, so a count here is a
+                # sign that something else is calling. Not counted: the
+                # upstream's own trouble (429, 500, 529, no answer), which the
+                # CLI meets on a busy day and retries, and a request with
+                # temperature, the one field of the CLI's the API is known to
+                # refuse (FIELDS).
+                if status in MALFORMED and "temperature" not in body:
                     upstream_errors += 1
                 save_state()
             log("request %d: cost $%.4f, job total $%.4f" % (n, cost, total))

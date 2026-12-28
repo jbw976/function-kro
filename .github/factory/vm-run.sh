@@ -20,9 +20,28 @@ set -euo pipefail
 # nix is found first, before anything of the VM's runs: its installer puts it
 # on PATH through a profile, and it resolves to a file in the read-only store.
 nix=$(readlink -f "$(command -v nix)")
+default_path=$PATH
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
 sudo useradd --system --no-create-home --shell /usr/sbin/nologin factory-vmm
+
+# Steps we don't write find their tools through the runner's default PATH
+# after the VM. proxy.sh took write access to it from everyone but its
+# owners; if the guard's or the VM's user can still write a directory on it,
+# or one above, a way out of either could leave a program there, so the VM
+# doesn't start.
+for u in factory-guard factory-vmm; do
+  for d in ${default_path//:/ }; do
+    [ "${d#/}" != "$d" ] || continue
+    while [ "$d" != / ] && [ -n "$d" ]; do
+      if [ -d "$d" ] && [ ! -k "$d" ] && sudo -u "$u" test -w "$d"; then
+        echo "::error::${u} can write ${d}, which is on the runner's default PATH or above a directory that is."
+        exit 1
+      fi
+      d=$(dirname "$d")
+    done
+  done
+done
 
 # KVM: modelplane's udev rule, with --settle so the check doesn't race it.
 echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules > /dev/null

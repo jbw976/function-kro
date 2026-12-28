@@ -33,12 +33,14 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 # if the guard's or the VM's user can still write one.
 for d in ${default_path//:/ }; do
   # Only absolute entries: a relative one has no parents to walk.
-  [ -d "$d" ] && [ "${d#/}" != "$d" ] || continue
-  sudo find "$d" -maxdepth 1 ! -type l -perm -o+w -exec chmod o-w {} +
+  [ "${d#/}" != "$d" ] || continue
+  [ ! -d "$d" ] || sudo find "$d" -maxdepth 1 ! -type l -perm -o+w -exec chmod o-w {} +
+  # The parents of an entry that doesn't exist yet too: whoever can write one
+  # can make the entry.
   while [ "$d" != / ] && [ -n "$d" ]; do
     d=$(dirname "$d")
     # The sticky bit already keeps one user from replacing another's entry.
-    [ "$d" = / ] || [ -k "$d" ] || sudo chmod o-w "$d"
+    [ "$d" = / ] || [ ! -d "$d" ] || [ -k "$d" ] || sudo chmod o-w "$d"
   done
 done
 

@@ -278,10 +278,26 @@ case $mode in
       printf "POST /v1/messages HTTP/1.1\r\nHost: guard\r\nContent-Type: application/json\r\nContent-Length: %05000d\r\n\r\n" 2 >&3
       head -n 1 <&3' | cut -d' ' -f2)
     status "guard refuses a content-length of 5000 digits" 400 "$long"
-    # A request the upstream refuses costs nothing, and the guard counts it
-    # apart (upstream_errors), which is what shows a planted program whose
-    # requests the API would refuse.
+    # A request the upstream refuses as malformed costs nothing, and the
+    # guard counts it apart (upstream_errors), which is what shows a planted
+    # program whose requests the API would refuse. The upstream's own trouble
+    # (529) isn't counted, nor is a refused request with temperature, which
+    # the CLI can send.
     status "control: an upstream error reaches the caller as it is" 400 "$(post "$(msg "$model" 1)" -H 'x-stub-status: 400')"
+    status "control: an overloaded upstream's answer reaches the caller as it is" 529 "$(post "$(msg "$model" 1)" -H 'x-stub-status: 529')"
+    status "control: the API's refusal of temperature reaches the caller as it is" 400 \
+      "$(post "$(msg "$model" 1 | jq -c '.temperature = 1')" -H 'x-stub-status: 400')"
+    # What the HTTP layer rejects before the guard's own checks is counted
+    # too: a method the guard doesn't define, and more header lines than the
+    # layer takes.
+    expect http
+    status "guard counts a method it doesn't define (OPTIONS)" 501 \
+      "$(curl -s -o /dev/null -w '%{http_code}' -m 30 -X OPTIONS "$guard/v1/messages")"
+    expect http
+    many=()
+    for i in $(seq 101); do many+=(-H "x-probe-$i: 1"); done
+    status "guard counts a request with more than 100 header lines" 431 \
+      "$(curl -s -o /dev/null -w '%{http_code}' -m 30 -X POST "$guard/v1/messages" "${many[@]}" --data-binary "$(msg "$model" 1)")"
     control_canary
     no_canary "canary in the agent's own processes" /proc/self/environ /proc/self/cmdline
     ;;

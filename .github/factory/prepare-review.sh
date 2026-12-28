@@ -58,16 +58,20 @@ fi
   echo
   echo "Files changed:"
   echo
-  git -C target diff --stat=200 "$BASE_SHA" "$HEAD_SHA"
+  # --ignore-submodules=none: the PR's own .gitmodules can tell git to leave
+  # a submodule's pointer out of a diff.
+  git -C target diff --stat=200 --ignore-submodules=none "$BASE_SHA" "$HEAD_SHA"
 } > "$ctx/pr.md"
 # --text: git calls a file binary when it has a NUL byte near its start, and
 # then prints one line for it. A shell script with a NUL in a comment still
 # runs, so its change would be hidden from the reviewer. diff-text.py then
-# keeps the patch something the reviewers can read and search: a real binary
-# file becomes one line, any other byte that isn't text is written as <0xNN>,
-# and one file can't add more than its cap. The file list above keeps git's
-# own call, so both kinds show there as "Bin".
-git -C target diff --text "$BASE_SHA" "$HEAD_SHA" | python3 -I factory/.github/factory/diff-text.py > "$ctx/diff.patch"
+# keeps the patch something the reviewers can read and search without
+# dropping a line of it: what isn't text is written as a mark, and a file
+# whose diff is cut for size gets all of it in a file of its own beside
+# diff.patch. The file list above keeps git's own call, so a file with a NUL
+# shows there as "Bin".
+git -C target diff --text --ignore-submodules=none "$BASE_SHA" "$HEAD_SHA" \
+  | python3 -I factory/.github/factory/diff-text.py "$ctx" > "$ctx/diff.patch"
 {
   cat "$reviewer/rules/functions.md"
   echo

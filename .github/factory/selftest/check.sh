@@ -131,7 +131,8 @@ if [ -f "$state" ] && [ -f "$OUT/selftest.json" ] && [ -s "$RECORD" ]; then
   line "$r" "the request cap refused one request, and every request is accounted for" "$(jq -c '{requests, forwarded, count_tokens, budget: .refused.budget, cap: .refused."request cap"}' "$state")"
   # What reached the upstream is what the guard says it forwarded.
   read -r msgs counts < <(jq -rs '[.[] | select(has("key_ok")) | .path | startswith("/v1/messages/count_tokens")] | "\(map(select(not)) | length) \(map(select(.)) | length)"' "$RECORD")
-  # One probe has the upstream refuse a request, and nothing else should.
+  # One probe has the upstream refuse a request as malformed. Two more get
+  # a 529 and a refusal of temperature, which aren't counted.
   ue=$(jq -r .upstream_errors "$state")
   if [ "$ue" = 1 ] && [ "$(jq -r .model_upstream_errors "$OUT/cost.json")" = 1 ]; then r=true; else r=false; fi
   line "$r" "the guard counted the one request the upstream refused, and no other" "$ue"
